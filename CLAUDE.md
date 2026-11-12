@@ -467,6 +467,21 @@ Por eso el stepper del AppBar (`ChatNavStepper`, ↑ 4/12 ↓) **no camina la li
 
 ---
 
+## ⬅️ El botón atrás (Android y navegador)
+
+Hasta el 12-nov-2026, el atrás de Android con un chat o la galería abiertos **sacaba de la app**. El chat y la galería no son rutas: son estado de `ChatsScreen`, que es la ruta raíz, y la raíz no puede hacer pop. Sólo la flecha del AppBar cerraba el chat.
+
+- **Un solo `PopScope`, el de `ChatsScreen`.** Flutter llama al `onPopInvoked` de **todos** los `PopScope` de una ruta: uno por capa haría dos cosas con un solo atrás (cerrar el chat y además la revisión).
+- **`systemBackStep`** (`lib/features/chat/system_back.dart`, tests en `test/system_back_test.dart`) actúa sobre lo que está arriba en pantalla: galería al frente → chat (en móvil, o en escritorio con la revisión detrás) → revisión de seguimiento (Revisar → Campañas → cerrar) → salir. **En escritorio, un chat sin revisión detrás sale de la app como siempre**: es la vista normal y no tiene flecha.
+- **El atrás y la flecha hacen lo mismo** (`_closeChat`). Lo que estuviera debajo (lista, galería, revisión) reaparece tal como estaba.
+- **Las capas van en un `Stack` de estructura fija** (contenido, revisión, galería; el orden es qué tapa a qué). Antes el `Stack` aparecía y desaparecía con la galería, y en móvil eso recreaba la lista y perdía su scroll.
+- **Lo que una ruta hace gratis con lo que tapa, una capa lo hace con `LayerVisibility`** (`ExcludeFocus` + `Offstage`): lo tapado no se pinta, no recibe toques, no anima, el lector de pantalla no lo lee y **suelta el foco**. Sin eso, el teclado del buscador quedaba encima de la revisión, o lo tecleado iba a un campo escondido.
+- **Una capa nueva** (algo que tapa la lista o el chat sin ser ruta) entra en ese `Stack` con `LayerVisibility`, en `systemBackStep` y en el `enabled` de `ChatNavShortcuts` si tapa el detalle en escritorio. La galería todavía usa `Offstage` a secas.
+
+**Fase 2 (no está hecho):** que el atrás cierre primero el buscador de la lista.
+
+---
+
 ## ↩️ Ir al mensaje citado (tocar la cita de una respuesta)
 
 Tocar la franja "Cliente / hola" de una respuesta lleva al mensaje original y lo resalta, aunque esté a cientos de mensajes, como en WhatsApp. No hizo falta tocar el backend: `quotedMessageId` es `contextInfo.stanzaId`, el `key.id` del original, que es justo el id de su doc en `messages/`.
@@ -1040,13 +1055,23 @@ Mandar decenas de mensajes en minutos a gente que no te tiene guardado es lo que
 - **Ninguna consulta nueva necesita índice compuesto:** la cola se lee por una sola igualdad (`campaignId`, `source` o `status`) y se ordena en memoria.
 - **Despliegue: backend → reglas → app.** La app nueva llama endpoints que el backend viejo no tiene.
 
+### La revisión vive debajo del chat (capa, no ruta)
+Campañas y Revisar eran rutas apiladas sobre la lista, y el chat es un widget de `ChatsScreen`. Para mostrarlo, "Ver conversación" las cerraba todas: al volver, el operador caía en la lista y tenía que entrar otra vez a la campaña, propuesta por propuesta, y perdía la pestaña y el scroll. Ahora son una **capa** de `ChatsScreen` (`_followupsOpen`), como la galería de medios. El chat se abre encima y volver la muestra tal como estaba, al instante y sin volver a leer Firestore. Campañas → Revisar navega dentro de un `Navigator` anidado de la capa.
+- **La revisión está al frente ⟺ está abierta y no hay chat abierto** (`_followupsInFront`, derivado de `selectedChatPhone`). No hay un flag de "tapada", a propósito: cualquier forma de abrir un chat (Ver conversación, push, bandeja, lista, buscador, galería) la tapa sola, así que un chat no puede quedar abierto invisible debajo de ella. **No agregar un flag de "tapada".**
+- **Abrir 📣 cierra el chat abierto** (en escritorio; en móvil el megáfono sólo se ve sin chat). Si la revisión estaba detrás, 📣 la muestra donde se quedó.
+- **En escritorio el chat lleva flecha sólo con la revisión detrás** ("Volver a la revisión"). Sigue ahí aunque se toque otro chat de la lista: la revisión sigue abierta hasta que alguien la cierra.
+- **Campañas es la primera ruta del `Navigator` anidado**: el AppBar no pone flecha solo, la pone `onClose`. `Navigator.of(context)` adentro resuelve al anidado. Los diálogos (`showDialog`) siguen yendo al raíz.
+- La capa muere al cerrarla o al cambiar de sesión: el dispatcher remonta `ChatsScreen` y se la lleva.
+- **Costo aceptado:** en iOS, deslizar desde el borde ya no cierra Campañas (sí vuelve de Revisar a Campañas).
+- Tests en `test/followups_layer_test.dart`: pestaña, scroll, el atrás encadenado y el foco.
+
 ### De paso se cerraron
 - `/send-reminders` y `/run-followups` no tenían auth: con un `accountId` y un `sessionKey` cualquiera podía mandarle recordatorios a todos los clientes de una cuenta ajena o gastarle la IA. Ahora exigen token y owner. El cron interno llama a los servicios directo.
 - **El comando "enviar recordatorios" por WhatsApp ya no existe.** Se leía en los mensajes ENTRANTES: cualquier cliente que lo escribiera disparaba el lote de recordatorios a todos los demás, y su mensaje desaparecía sin quedar pendiente. Lo reemplaza el botón **"Enviar ahora"** del owner en Ajustes › Conexión (`POST /send-reminders`, en segundo plano). **No volver a leer comandos del operador en mensajes entrantes:** desde un dispositivo vinculado no se distingue al operador de un cliente.
 - **Los recordatorios salen una vez por día** (`remindersRanToday`, tests en `reminderService.test.ts`). No tienen dedupe por cita, así que un segundo lote el mismo día le mandaba a cada cliente su recordatorio dos veces. Cada corrida deja `reminder_last_run` en el doc de la sesión, marcado `running` **antes** del primer envío: el cron se salta el día si ya salió algo o si una corrida quedó a medias (el proceso murió), y "Enviar ahora" pide confirmación (`force`). Una corrida de hoy que no mandó nada (todo falló) sí deja reintentar. Tampoco corren dos lotes a la vez en el proceso.
 - El barrido diario escribía el chat con `set(merge)`: un chat borrado mientras la IA pensaba renacía como fantasma. Ahora `update`.
 
-**Fase 2 (no está hecho):** campañas con plantilla aprobada en Cloud API (hoy un chat con la ventana de 24 h cerrada no se deja aprobar), lista chat por chat de por qué no entró, push al terminar el análisis, adjuntar una imagen al mensaje, campañas recurrentes y métricas de respuesta por campaña.
+**Fase 2 (no está hecho):** aprobar, rechazar o editar la propuesta desde el chat abierto (una franja cuando `followup_status == 'queued'`), que quita la vuelta a la revisión; que ↑/↓ del chat recorran *Por revisar*; campañas con plantilla aprobada en Cloud API (hoy un chat con la ventana de 24 h cerrada no se deja aprobar), lista chat por chat de por qué no entró, push al terminar el análisis, adjuntar una imagen al mensaje, campañas recurrentes y métricas de respuesta por campaña.
 
 ---
 

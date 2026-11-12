@@ -25,6 +25,7 @@ import 'package:crm_whatsapp/core/utils/hold_cache_until_server.dart';
 import 'package:crm_whatsapp/core/utils/phone_input.dart';
 import 'package:crm_whatsapp/core/utils/phone_search.dart';
 import 'package:crm_whatsapp/core/utils/session_phone.dart';
+import 'package:crm_whatsapp/core/widgets/layer_visibility.dart';
 import 'package:crm_whatsapp/features/settings.dart';
 import 'package:crm_whatsapp/features/accounts.dart';
 import 'package:crm_whatsapp/features/accounts/session_switch.dart';
@@ -34,6 +35,7 @@ import 'chat_filter.dart';
 import 'messages_view.dart';
 import 'number_change_divider.dart';
 import 'media_vault_screen.dart';
+import 'system_back.dart';
 import 'widgets/ai_state_indicator.dart';
 import 'widgets/chat_nav_stepper.dart';
 import 'widgets/inbox_view_dropdown.dart';
@@ -148,6 +150,14 @@ class _ChatsScreenState extends State<ChatsScreen> {
   // de un chat abierto desde ella, y el back regresa a la galería con su scroll
   // y filtros intactos — mismo patrón que la persistencia del buscador.
   bool _showMediaVault = false;
+
+  // Campañas de seguimiento como capa, por lo mismo que la galería: "Ver
+  // conversación" abre el chat encima y volver muestra la revisión tal como
+  // estaba (pestaña, scroll, lo escrito), sin volver a leer Firestore.
+  // Campañas → Revisar navega dentro de su propio Navigator. Está al frente
+  // sólo sin chat abierto (ver _followupsInFront).
+  bool _followupsOpen = false;
+  final GlobalKey<NavigatorState> _followupsNav = GlobalKey();
 
   // Cola de navegación entre chats: una FOTO del orden filtrado, tomada al
   // abrir un chat desde la lista. NO es la lista viva, y esa es toda la idea:
@@ -637,8 +647,9 @@ class _ChatsScreenState extends State<ChatsScreen> {
     });
   }
 
-  // Desde la bandeja: abrir el chat del que te hablan. No es una posición en
-  // una secuencia, así que sin flechas (igual que abrir por push).
+  // Desde la bandeja o desde la revisión de seguimiento: abrir el chat del que
+  // te hablan. No es una posición en una secuencia, así que sin flechas (igual
+  // que abrir por push). La revisión queda viva debajo.
   void _openChatFromInbox(String chatId) {
     _listScaffoldKey.currentState?.closeEndDrawer();
     _desktopScaffoldKey.currentState?.closeEndDrawer();
@@ -752,22 +763,75 @@ class _ChatsScreenState extends State<ChatsScreen> {
     );
   }
 
+  // La revisión está al frente si está abierta y no hay chat encima. No hay
+  // un flag de "tapada": cualquier forma de abrir un chat (Ver conversación,
+  // push, bandeja, lista, buscador, galería) la tapa sola, así que un chat no
+  // puede quedar abierto invisible debajo de ella. Cerrar el chat la destapa.
+  bool get _followupsInFront => _followupsOpen && selectedChatPhone == null;
+
+  // Abre la revisión, o la vuelve a mostrar donde se quedó si estaba detrás de
+  // un chat (escritorio: el megáfono sigue a la vista). Cierra el chat abierto
+  // porque la revisión sólo está al frente sin chat; en móvil el megáfono ya
+  // sólo se ve sin chat.
   void _openCampaigns() {
-    final listRoute = ModalRoute.of(context);
-    Navigator.of(context).push(MaterialPageRoute(
-      builder: (_) => FollowupCampaignsScreen(
-        accountId: widget.accountId,
-        sessionId: widget.sessionId!,
-        sessionName: _current?.name ?? displayPhone(widget.sessionId!),
-        isOwner: AccountContextService().isOwner,
-        // Ver conversación: se vuelve a la lista y se abre ahí, sin flechas
-        // (no es una posición dentro de la lista), igual que desde la bandeja.
-        onOpenChat: (chatId) {
-          Navigator.of(context).popUntil((route) => route == listRoute || route.isFirst);
-          _openChatFromInbox(chatId);
-        },
+    setState(() {
+      _followupsOpen = true;
+      selectedChatPhone = null;
+      _clearNavQueue();
+      _clearJumpTarget();
+    });
+  }
+
+  void _closeFollowups() => setState(() => _followupsOpen = false);
+
+  // La flecha del chat y el atrás del sistema. Lo que estuviera debajo (la
+  // lista, la galería en móvil, la revisión) reaparece tal como estaba.
+  void _closeChat() => setState(() => selectedChatPhone = null);
+
+  // La primera ruta del Navigator anidado (Campañas). Las de adentro las abre
+  // ella misma con Navigator.of(context), que resuelve al anidado.
+  Widget _buildFollowupsLayer() {
+    return Navigator(
+      key: _followupsNav,
+      onGenerateRoute: (_) => MaterialPageRoute(
+        builder: (_) => FollowupCampaignsScreen(
+          accountId: widget.accountId,
+          sessionId: widget.sessionId!,
+          sessionName: _current?.name ?? displayPhone(widget.sessionId!),
+          isOwner: AccountContextService().isOwner,
+          // Ver conversación: el chat se abre encima, sin flechas (no es una
+          // posición dentro de la lista), igual que desde la bandeja.
+          onOpenChat: _openChatFromInbox,
+          onClose: _closeFollowups,
+        ),
       ),
-    ));
+    );
+  }
+
+  BackStep _backStep() => systemBackStep(
+        isMobile: MediaQuery.of(context).size.width < 600,
+        chatOpen: selectedChatPhone != null,
+        vaultOpen: _showMediaVault,
+        followupsOpen: _followupsOpen,
+      );
+
+  // Atrás del sistema (Android, navegador). Un solo PopScope para toda la
+  // pantalla: Flutter llama al onPopInvoked de TODOS los de la ruta, y uno por
+  // capa haría dos cosas con un solo atrás.
+  Future<void> _systemBack() async {
+    switch (_backStep()) {
+      case BackStep.closeVault:
+        setState(() => _showMediaVault = false);
+      case BackStep.closeChat:
+        _closeChat();
+      case BackStep.followupsBack:
+        // Revisar → Campañas. En Campañas (primera ruta) no hay a dónde
+        // volver dentro de la capa: se cierra.
+        final popped = await _followupsNav.currentState?.maybePop() ?? false;
+        if (!popped && mounted) _closeFollowups();
+      case BackStep.leave:
+        break;
+    }
   }
 
   // Abre un chat desde la lista y congela el orden visible como cola. `order`
@@ -936,26 +1000,45 @@ class _ChatsScreenState extends State<ChatsScreen> {
             ),
           );
 
-    if (!_showMediaVault) return content;
-
-    // Galería de medios como capa superior. En móvil queda viva Offstage cuando
-    // hay un chat abierto desde ella, para que el back regrese a la galería con
-    // su estado intacto (mismo patrón que el buscador). En desktop se muestra
-    // full-screen y se cierra al saltar a un chat (ver _onMediaJumpToChat).
-    return Stack(
-      children: [
-        content,
-        Offstage(
-          offstage: isMobile && selectedChatPhone != null,
-          child: MediaVaultScreen(
-            accountId: widget.accountId,
-            sessionId: widget.sessionId!,
-            sessionAlias: _current?.name ?? widget.sessionId!,
-            onClose: () => setState(() => _showMediaVault = false),
-            onJumpToChat: _onMediaJumpToChat,
-          ),
-        ),
-      ],
+    // Las capas van en un Stack de estructura fija: poner y quitar el Stack
+    // según haya capas recreaba la lista (y perdía su scroll) en móvil al
+    // abrir la galería. Orden = qué tapa a qué; systemBackStep lo sigue.
+    return PopScope(
+      canPop: _backStep() == BackStep.leave,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _systemBack();
+      },
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          LayerVisibility(visible: !_followupsInFront, child: content),
+          // Revisión de seguimiento: viva debajo del chat abierto desde ella
+          // (ver _followupsInFront).
+          if (_followupsOpen)
+            LayerVisibility(
+              key: const ValueKey('followups'),
+              visible: _followupsInFront,
+              child: _buildFollowupsLayer(),
+            ),
+          // Galería de medios, arriba de todo. En móvil queda viva Offstage
+          // cuando hay un chat abierto desde ella, para que el back regrese a
+          // la galería con su estado intacto (mismo patrón que el buscador).
+          // En desktop se muestra full-screen y se cierra al saltar a un chat
+          // (ver _onMediaJumpToChat).
+          if (_showMediaVault)
+            Offstage(
+              key: const ValueKey('media_vault'),
+              offstage: isMobile && selectedChatPhone != null,
+              child: MediaVaultScreen(
+                accountId: widget.accountId,
+                sessionId: widget.sessionId!,
+                sessionAlias: _current?.name ?? widget.sessionId!,
+                onClose: () => setState(() => _showMediaVault = false),
+                onJumpToChat: _onMediaJumpToChat,
+              ),
+            ),
+        ],
+      ),
     );
   }
 
@@ -1832,14 +1915,14 @@ class _ChatsScreenState extends State<ChatsScreen> {
 
             return Scaffold(
               appBar: AppBar(
-                leading: MediaQuery.of(context).size.width < 600
+                // En móvil siempre (el chat tapa la lista). En escritorio sólo
+                // con la revisión de seguimiento detrás: es el camino de vuelta
+                // a ella. Mismo método que el atrás del sistema.
+                leading: MediaQuery.of(context).size.width < 600 || _followupsOpen
                     ? IconButton(
                         icon: const Icon(Icons.arrow_back),
-                        onPressed: () {
-                          setState(() {
-                            selectedChatPhone = null;
-                          });
-                        },
+                        tooltip: _followupsOpen ? 'Volver a la revisión' : null,
+                        onPressed: _closeChat,
                       )
                     : null,
                 title: Column(

@@ -23,12 +23,17 @@ class FollowupCampaignsScreen extends StatefulWidget {
   final bool isOwner;
   final ValueChanged<String> onOpenChat;
 
+  /// Cierra la capa. Esta pantalla es la primera ruta del Navigator anidado
+  /// de la lista de chats, así que el AppBar no pondría flecha sola.
+  final VoidCallback onClose;
+
   const FollowupCampaignsScreen({
     required this.accountId,
     required this.sessionId,
     required this.sessionName,
     required this.isOwner,
     required this.onOpenChat,
+    required this.onClose,
     super.key,
   });
 
@@ -111,6 +116,7 @@ class _FollowupCampaignsScreenState extends State<FollowupCampaignsScreen> {
     return Scaffold(
       backgroundColor: darkBg,
       appBar: AppBar(
+        leading: BackButton(onPressed: widget.onClose),
         title: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [

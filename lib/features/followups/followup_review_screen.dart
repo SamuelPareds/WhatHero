@@ -52,7 +52,9 @@ class _FollowupReviewScreenState extends State<FollowupReviewScreen> {
   bool _cancelling = false;
 
   void _openChat(String chatId) {
-    // La pantalla de revisión va encima de la lista; el chat se abre en ella.
+    // El chat se abre encima y esta pantalla queda viva debajo: al volver del
+    // chat aparece tal como estaba (pestaña, scroll). Ver CLAUDE.md, "La
+    // revisión vive debajo del chat".
     widget.onOpenChat(chatId);
   }
 
