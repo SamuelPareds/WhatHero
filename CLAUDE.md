@@ -514,6 +514,20 @@ Cada cita tocada apila el mensaje desde el que se tocó (`_returnStack`). Mientr
 
 ---
 
+## 📅 La fecha flotante (de qué día es lo que estás leyendo)
+
+En un día con muchos mensajes, para saber de qué fecha era uno había que subir hasta su separador. Ahora, al deslizar, arriba flota la fecha del mensaje que pasa por debajo, como en WhatsApp. Se va 1,8 s después del último movimiento: si se quedara fija, taparía siempre la parte de arriba de la burbuja superior. También aparece en los saltos (cita, buscador) y dice de qué día es el mensaje al que llegaste.
+
+- **No es un encabezado fijado de verdad** (`SliverPersistentHeader` en un `SliverMainAxisGroup` por día). La lista es `reverse: true` y un encabezado fijado se pegaría abajo. Además, partirla en grupos cambiaría los índices de los que depende el salto (`jump_to_message.dart`). Es una píldora encima de la lista (`StickyDayHeader`, `lib/features/chat/sticky_day_header.dart`) que mira qué día pasa por debajo.
+- **Nunca dos fechas apiladas arriba.** Si el separador real asoma en la zona de la píldora, la flotante se esconde y se ve ése. Sin mensaje bajo la píldora (el hueco arriba de un chat corto, el spinner de "cargar más"), no hay fecha. Las reglas están en `stickyDayAt`.
+- **Un ítem nuevo de la lista va envuelto en `DayProbe`** con su día, igual que en `IndexProbe`. Sin él, la fecha flotante no lo ve. El separador se registra solo (`DaySeparator`).
+- **Se mide después del frame**, con las posiciones que dejó el layout, y nunca con `setState` dentro de la notificación de scroll: puede llegar en medio de un layout. El temporizador se reinicia con cada movimiento y no espera al `ScrollEnd`: si la lista se reemplaza a medio scroll, ese aviso puede no llegar y la píldora quedaría pegada.
+- **El formato es el de WhatsApp:** `Hoy`, `Ayer`, `sáb 7 de nov` y, de otro año, `mié 31 de dic de 2025` (`formatDayLabel`). Los separadores de la lista usan el mismo, así que la flotante y el separador no cambian de forma al reemplazarse. Antes decían `07-11-2026`.
+- **Los días se cuentan en UTC** (`calendarDaysAgo`, que también usa la lista de chats). En un país con horario de verano, la medianoche del día del cambio está a 23 h de la anterior, y `difference().inDays` daba 0: un mensaje de ayer decía "Hoy".
+- `test/sticky_day_header_test.dart` recorre una conversación de cuatro días y comprueba **en cada posición** que la fecha sea la del mensaje de abajo, o que haya un separador real en su lugar.
+
+---
+
 ## 👥 Presencia del equipo (quién está en un chat y quién está respondiendo)
 
 Dos operadores abrían el mismo chat sin saberlo y el cliente recibía dos respuestas. Ahora cada uno ve, en la lista y sobre el composer, si un compañero **está en ese chat** o **está respondiendo**, y un choque real ("te respondieron mientras escribías") lo frena antes de enviar.

@@ -26,6 +26,7 @@ import 'internal_timeline.dart';
 import 'jump_to_message.dart';
 import 'number_change_divider.dart';
 import 'reply_collision.dart';
+import 'sticky_day_header.dart';
 import 'widgets/cloud_api_template_sheet.dart';
 import 'widgets/internal_message_card.dart';
 import 'widgets/message_bubble.dart';
@@ -126,6 +127,8 @@ class _MessagesViewState extends State<MessagesView> {
   String? _highlightId;
   final GlobalKey _jumpKey = GlobalKey();
   final BuiltIndexTracker _builtItems = BuiltIndexTracker();
+  // Qué día pasa debajo de la fecha flotante (ver sticky_day_header.dart).
+  final StickyDayTracker _dayItems = StickyDayTracker();
   bool _jumpPreparing = false;
   // Salto cuyo recorrido está en curso. Mientras tanto _scrollListener no
   // pagina: el recorrido pasa cerca del tope y lo confundiría con "el usuario
@@ -256,21 +259,6 @@ class _MessagesViewState extends State<MessagesView> {
 
   void _clearReplyDraft() {
     _replyDraft.value = null;
-  }
-
-  // Cabecera de día estilo WhatsApp: 'Hoy' / 'Ayer' / 'DD-MM-YYYY'.
-  // Compara por year/month/day para evitar el bug clásico de "23h ≠ ayer"
-  // cuando la diferencia horaria cae al otro lado de medianoche.
-  String _formatDaySeparator(DateTime date) {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final messageDay = DateTime(date.year, date.month, date.day);
-    final diffDays = today.difference(messageDay).inDays;
-    if (diffDays == 0) return 'Hoy';
-    if (diffDays == 1) return 'Ayer';
-    final dd = date.day.toString().padLeft(2, '0');
-    final mm = date.month.toString().padLeft(2, '0');
-    return '$dd-$mm-${date.year}';
   }
 
   bool _isSameDay(DateTime a, DateTime b) {
@@ -2216,7 +2204,10 @@ class _MessagesViewState extends State<MessagesView> {
             onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
             child: Stack(
             children: [
-              StreamBuilder<QuerySnapshot>(
+              // Fecha flotante arriba mientras se desliza, como WhatsApp.
+              StickyDayHeader(
+                tracker: _dayItems,
+                child: StreamBuilder<QuerySnapshot>(
             stream: FirebaseFirestore.instance
                 .collection(accountsCollection)
                 .doc(widget.accountId)
@@ -2372,7 +2363,10 @@ class _MessagesViewState extends State<MessagesView> {
                     return IndexProbe(
                       index: index,
                       tracker: _builtItems,
-                      child: MessageBubble(
+                      child: DayProbe(
+                        day: p.timestamp,
+                        tracker: _dayItems,
+                        child: MessageBubble(
                         key: ValueKey(p.tempId),
                         text: p.text,
                         fromMe: true,
@@ -2402,6 +2396,7 @@ class _MessagesViewState extends State<MessagesView> {
                           onRetry: () => _retryPending(p),
                           onDiscard: () => PendingMessagesService().discard(p.tempId),
                         ),
+                      ),
                       ),
                     );
                   }
@@ -2472,7 +2467,8 @@ class _MessagesViewState extends State<MessagesView> {
                       ? Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            if (showSeparator) _DateSeparator(_formatDaySeparator(entryDate)),
+                            if (showSeparator)
+                              DaySeparator(day: entryDate, tracker: _dayItems),
                             if (numberChange != null)
                               _NumberChangeMark(
                                 icon: Icons.swap_horiz,
@@ -2491,10 +2487,15 @@ class _MessagesViewState extends State<MessagesView> {
 
                   // El salto necesita saber qué índices están construidos para
                   // decidir hacia dónde seguir (ver jump_to_message.dart).
+                  // Y la fecha flotante, qué día pasa por debajo.
                   return IndexProbe(
                     index: index,
                     tracker: _builtItems,
-                    child: item,
+                    child: DayProbe(
+                      day: entryDate,
+                      tracker: _dayItems,
+                      child: item,
+                    ),
                   );
                 },
               );
@@ -2504,6 +2505,7 @@ class _MessagesViewState extends State<MessagesView> {
               );
             },
           ),
+              ),
               Positioned(
                 right: 16,
                 bottom: 16,
@@ -3015,38 +3017,6 @@ class _NumberChangeMark extends StatelessWidget {
           ),
           line,
         ],
-      ),
-    );
-  }
-}
-
-// Chip centrado de cabecera de día, estilo WhatsApp/Apple dark. Translúcido
-// sobre el fondo del chat con borde aqua sutil para que respire sin gritar.
-class _DateSeparator extends StatelessWidget {
-  final String label;
-  const _DateSeparator(this.label);
-
-  @override
-  Widget build(BuildContext context) {
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 12),
-      child: Center(
-        child: Container(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          decoration: BoxDecoration(
-            color: darkBg.withValues(alpha: 0.85),
-            borderRadius: BorderRadius.circular(10),
-            border: Border.all(color: primaryAqua.withValues(alpha: 0.15)),
-          ),
-          child: Text(
-            label,
-            style: const TextStyle(
-              color: lightText,
-              fontSize: 12,
-              fontWeight: FontWeight.w600,
-            ),
-          ),
-        ),
       ),
     );
   }

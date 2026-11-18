@@ -35,6 +35,7 @@ import 'chat_filter.dart';
 import 'messages_view.dart';
 import 'number_change_divider.dart';
 import 'media_vault_screen.dart';
+import 'sticky_day_header.dart' show calendarDaysAgo;
 import 'system_back.dart';
 import 'widgets/ai_state_indicator.dart';
 import 'widgets/chat_nav_stepper.dart';
@@ -2922,13 +2923,11 @@ class _ChatTile extends StatelessWidget {
   String _formatTimestamp(DateTime? dateTime) {
     if (dateTime == null) return '';
 
-    // El corte de día se hace por calendario (year/month/day), no por
-    // duración: 'Ayer' debe significar "el día calendario anterior", no
-    // "hace 24-48h". Ver mismo patrón en messages_view._formatDaySeparator.
+    // El corte de día se hace por calendario, no por duración: 'Ayer' debe
+    // significar "el día calendario anterior", no "hace 24-48h". El mismo
+    // conteo que los separadores de la conversación (calendarDaysAgo).
     final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
-    final messageDay = DateTime(dateTime.year, dateTime.month, dateTime.day);
-    final diffDays = today.difference(messageDay).inDays;
+    final diffDays = calendarDaysAgo(dateTime, now: now);
 
     if (diffDays <= 0) {
       // Mismo día: tiempo relativo reciente.
