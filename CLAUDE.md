@@ -326,6 +326,23 @@ Por socket, el toast "✓ Archivo enviado" salía apenas se emitía, y si el bac
 
 ---
 
+## ⚡ Respuestas rápidas: el catálogo vive en memoria
+
+Con mala red, el selector `/` del composer tardaba en aparecer. Cada apertura hacía un `.get()`, y el `.get()` por defecto **espera al servidor aunque el caché tenga los docs**. Además, al cerrarse el selector se tiraba el catálogo, así que el viaje (y N lecturas facturadas) se pagaba en cada `/`. La persistencia de Firestore ya estaba activa en móvil: el problema era no usarla.
+
+- **`QuickResponsesCatalog`** (`lib/core/services/quick_responses_catalog.dart`) es un listener sobre `quick_responses.orderBy('order')`. **Su dueño es `ChatsScreen`**, que hay una por sesión. Arranca al abrir la sesión, no al primer `/`: el catálogo llega mientras el operador lee la lista. `MessagesView` se recrea por chat y sólo filtra lo que ya está en memoria.
+- **En móvil funciona sin red**, también en arranque en frío: el primer snapshot sale del caché persistente. En web hay una carga por sesión abierta, en segundo plano. Las ediciones de Ajustes, de otro operador o de otro dispositivo llegan solas.
+- **Costo:** N lecturas por sesión abierta + 1 por doc cambiado, en vez de N por cada `/`.
+- **Sin `holdCacheUntilServer`, a propósito.** La lista de chats lo necesita porque su caché es un subconjunto que dejó otro listener. Aquí la única consulta sobre `quick_responses` es la colección entera (este listener y el `.get()` de Ajustes): el caché es la lista completa, a lo más un poco vieja. **Una consulta filtrada nueva sobre `quick_responses` rompe esa garantía**, y el selector podría abrir con sólo una parte.
+- **Sin persistencia en web, también a propósito:** sería un cambio global (todos los listeners, IndexedDB, varias pestañas) y llevaría la trampa del caché parcial a cada lista.
+- **El resaltado sigue al mismo `id`** cuando el catálogo cambia con el panel abierto (`keepHighlight`, `lib/features/chat/quick_response_picker.dart`, tests en `test/quick_response_picker_test.dart`). Volver arriba haría que un Enter a mitad de ↑/↓ eligiera otra plantilla. Sólo un filtro nuevo vuelve el resaltado arriba.
+- **Elegir una respuesta con adjunto suelta el token.** El `/filtro` se queda escrito, y sin soltarlo una edición remota reabría el panel sola, detrás del diálogo, y el Enter del composer se iba al selector.
+- **Si el listener muere por un error** (permisos), se loguea `[QuickResponses]`, se conserva lo último y el siguiente `/` lo reabre. Un corte de red no es un error de listener: Firestore reconecta solo.
+- La vista previa de imagen del diálogo de envío cae a la ficha de archivo si la foto no carga: el envío no la necesita (el backend baja el archivo).
+- La regla del listado vive en `rules-tests/` (*el restringido lista las respuestas rápidas de su sesión*).
+
+---
+
 ## 💬 Escribir primero (chat con un número que nunca escribió)
 
 El FAB de la lista de chats abre `NewChatSheet`: bandera + código de país a la izquierda, número nacional a la derecha. El operador escribe **sus 10 dígitos de siempre** y nosotros armamos el E.164.

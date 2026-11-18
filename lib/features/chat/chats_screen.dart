@@ -17,6 +17,7 @@ import 'package:crm_whatsapp/core/services/api_client.dart';
 import 'package:crm_whatsapp/core/services/internal_messages_service.dart';
 import 'package:crm_whatsapp/core/services/notification_service.dart';
 import 'package:crm_whatsapp/core/services/presence_reporter.dart';
+import 'package:crm_whatsapp/core/services/quick_responses_catalog.dart';
 import 'package:crm_whatsapp/core/services/socket_service.dart';
 import 'package:crm_whatsapp/core/services/storage_service.dart';
 import 'package:crm_whatsapp/core/services/team_presence_service.dart';
@@ -128,6 +129,11 @@ class _ChatsScreenState extends State<ChatsScreen> {
   final ValueNotifier<QuerySnapshot?> _chats = ValueNotifier(null);
   StreamSubscription? _chatsSubscription;
 
+  // Respuestas rápidas de la sesión, en memoria y en vivo: el "/" del composer
+  // filtra aquí sin esperar red. Vive aquí y no en MessagesView porque ésa se
+  // recrea por chat. null sólo en la bienvenida.
+  QuickResponsesCatalog? _quickResponses;
+
   StreamSubscription? _statusSubscription;
   StreamSubscription? _humanAttentionSubscription;
   StreamSubscription? _labelsSubscription;
@@ -209,6 +215,12 @@ class _ChatsScreenState extends State<ChatsScreen> {
     }
     if (widget.sessionId != null) {
       _listenChats();
+      // Arranca ya, no al primer "/": así llega mientras el operador lee la
+      // lista y el selector abre al instante.
+      _quickResponses = QuickResponsesCatalog.forSession(
+        accountId: widget.accountId,
+        sessionId: widget.sessionId!,
+      )..start();
       _subscribeToLabels();
       _loadTeamInbox();
     }
@@ -352,6 +364,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
     searchController.dispose();
     _chatsSubscription?.cancel();
     _chats.dispose();
+    _quickResponses?.dispose();
     _statusSubscription?.cancel();
     _humanAttentionSubscription?.cancel();
     _labelsSubscription?.cancel();
@@ -2161,6 +2174,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                       sessionId: widget.sessionId!,
                       sessionKey: widget.sessionKey,
                       accountId: widget.accountId,
+                      quickResponses: _quickResponses!,
                       sessionAiEnabled: sessionAiEnabled,
                       sessionAiHasCredentials: sessionAiHasCredentials,
                       isCloudApi: sessionData?['provider'] == 'cloud_api',

@@ -16,6 +16,7 @@ import 'package:crm_whatsapp/core/services/api_client.dart';
 import 'package:crm_whatsapp/core/services/internal_messages_service.dart';
 import 'package:crm_whatsapp/core/services/pending_messages_service.dart';
 import 'package:crm_whatsapp/core/services/presence_reporter.dart';
+import 'package:crm_whatsapp/core/services/quick_responses_catalog.dart';
 import 'package:crm_whatsapp/core/services/socket_service.dart';
 import 'package:crm_whatsapp/core/services/team_presence_service.dart';
 import 'package:crm_whatsapp/features/settings.dart';
@@ -25,6 +26,7 @@ import 'package:crm_whatsapp/features/followups/followup_message.dart';
 import 'internal_timeline.dart';
 import 'jump_to_message.dart';
 import 'number_change_divider.dart';
+import 'quick_response_picker.dart';
 import 'reply_collision.dart';
 import 'sticky_day_header.dart';
 import 'widgets/cloud_api_template_sheet.dart';
@@ -48,6 +50,9 @@ class MessagesView extends StatefulWidget {
   final String sessionId;
   final String? sessionKey;
   final String accountId;
+  // Respuestas rápidas de la sesión, ya en memoria y en vivo. Las mantiene
+  // ChatsScreen: esta vista se recrea por chat y perdería el catálogo.
+  final QuickResponsesCatalog quickResponses;
   // Master switch del auto-responder a nivel sesión (`ai_enabled` en Firestore).
   // Distinto de `sessionAiHasCredentials`: el asistente puede estar configurado
   // (con API key válida) pero apagado a propósito para no responder solo.
@@ -80,6 +85,7 @@ class MessagesView extends StatefulWidget {
     required this.sessionId,
     this.sessionKey,
     required this.accountId,
+    required this.quickResponses,
     required this.sessionAiEnabled,
     required this.sessionAiHasCredentials,
     this.isCloudApi = false,
@@ -156,13 +162,9 @@ class _MessagesViewState extends State<MessagesView> {
   static const double _qrMaxHeight = _qrRowHeight * 4;
 
   String _quickResponseFilter = '';
-  // Catálogo completo de la sesión. Se lee UNA vez por apertura del selector y
-  // se filtra en memoria: antes había un .get() por tecla que, además de
-  // cobrar N lecturas por palabra, podía resolver fuera de orden y pintar una
-  // lista vieja encima de la nueva.
-  List<Map<String, dynamic>> _qrAll = [];
-  bool _qrLoaded = false;
-  bool _qrLoading = false;
+  // El catálogo completo es `widget.quickResponses` (en memoria y en vivo,
+  // ver QuickResponsesCatalog): cada tecla sólo filtra, sin lecturas ni
+  // esperas de red.
   // Lo que se ve ahora y cuál fila está resaltada (navegable con ↑/↓).
   List<Map<String, dynamic>> _qrFiltered = [];
   int _qrIndex = 0;
@@ -341,11 +343,16 @@ class _MessagesViewState extends State<MessagesView> {
             .cachedTeammates(widget.accountId, widget.sessionId) ??
         const [];
     _loadTeammates();
+    widget.quickResponses.addListener(_onQuickResponsesChanged);
   }
 
   @override
   void didUpdateWidget(MessagesView old) {
     super.didUpdateWidget(old);
+    if (widget.quickResponses != old.quickResponses) {
+      old.quickResponses.removeListener(_onQuickResponsesChanged);
+      widget.quickResponses.addListener(_onQuickResponsesChanged);
+    }
     // Nuevo objetivo de salto mientras el chat ya está abierto (p. ej. tocar
     // otro resultado del buscador en el mismo contacto).
     if (widget.jumpToMessageId != null &&
@@ -366,6 +373,7 @@ class _MessagesViewState extends State<MessagesView> {
         .setComposing(widget.sessionId, widget.phoneNumber, false);
     _collision.dispose();
     _scrollController.dispose();
+    widget.quickResponses.removeListener(_onQuickResponsesChanged);
     _qrScroll.dispose();
     _replyDraft.dispose();
     _isFollowupChat.dispose();
@@ -1770,63 +1778,50 @@ class _MessagesViewState extends State<MessagesView> {
     _quickResponseFilter =
         value.substring(token.start + 1, token.end).toLowerCase();
 
-    if (_qrLoaded) {
-      _applyQuickResponseFilter();
-    } else {
-      _loadQuickResponses();
-    }
+    // Revive el listener si murió por un error; con uno vivo no hace nada.
+    widget.quickResponses.start();
+    _applyQuickResponseFilter();
   }
 
-  // Una sola lectura por apertura del selector: el catálogo entra en memoria y
-  // las teclas siguientes sólo filtran sobre lo ya cargado.
-  Future<void> _loadQuickResponses() async {
-    if (_qrLoading) return; // ya hay una en vuelo: al resolver filtra lo último
-    _qrLoading = true;
-    try {
-      final snapshot = await FirebaseFirestore.instance
-          .collection(accountsCollection)
-          .doc(widget.accountId)
-          .collection('whatsapp_sessions')
-          .doc(widget.sessionId)
-          .collection('quick_responses')
-          .orderBy('order', descending: false)
-          .get();
-
-      if (!mounted) return;
-      // El token pudo morir mientras volaba el .get() (borró el "/", envió el
-      // mensaje o cerró con Esc): no abrimos un panel que ya nadie pidió.
-      if (_activeTokenRange == null || _qrDismissed) return;
-
-      _qrAll = snapshot.docs.map((doc) => {...doc.data(), 'id': doc.id}).toList();
-      _qrLoaded = true;
-      _applyQuickResponseFilter();
-    } catch (e) {
-      debugPrint('Error loading quick responses: $e');
-    } finally {
-      _qrLoading = false;
-    }
+  // El catálogo cambió (llegó del servidor, o alguien editó una respuesta en
+  // Ajustes o en otro dispositivo). Sólo importa con el selector pedido: si el
+  // "/" se escribió antes de que llegara (web, recién abierta la sesión), el
+  // panel se abre solo ahora.
+  void _onQuickResponsesChanged() {
+    if (!mounted || _internalMode) return;
+    if (_activeTokenRange == null || _qrDismissed) return;
+    _applyQuickResponseFilter(keepSelection: true);
   }
 
-  void _applyQuickResponseFilter() {
-    final filtered = _qrAll.where((qr) {
-      final title = (qr['title'] as String? ?? '').toLowerCase();
-      return title.contains(_quickResponseFilter);
-    }).toList();
+  // [keepSelection]: la lista cambió sin que el operador tocara el filtro, así
+  // que el resaltado sigue a la misma respuesta. Volver arriba haría que un
+  // Enter a mitad de ↑/↓ eligiera otra plantilla. Un filtro nuevo, en cambio,
+  // es otra lista: el resaltado vuelve arriba.
+  void _applyQuickResponseFilter({bool keepSelection = false}) {
+    final filtered =
+        filterQuickResponses(widget.quickResponses.value, _quickResponseFilter);
+    final index = keepSelection
+        ? keepHighlight(before: _qrFiltered, index: _qrIndex, after: filtered)
+        : 0;
 
     setState(() {
       _qrFiltered = filtered;
-      _qrIndex = 0; // otra lista, el resaltado vuelve arriba
+      _qrIndex = index;
     });
-    if (_qrScroll.hasClients) _qrScroll.jumpTo(0);
+    if (!keepSelection) {
+      if (_qrScroll.hasClients) _qrScroll.jumpTo(0);
+    } else {
+      // El panel puede estar recién montado: su scroll existe tras el frame.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _ensureQuickResponseVisible();
+      });
+    }
   }
 
-  // `dismissed: true` sólo cuando lo cierra el usuario con Esc. Soltar el
-  // catálogo hace que la próxima apertura relea (así se ven al instante las
-  // respuestas que se acaban de editar en Ajustes).
+  // `dismissed: true` sólo cuando lo cierra el usuario con Esc. El catálogo no
+  // se suelta: vive en ChatsScreen y se actualiza solo.
   void _closeQuickResponses({bool dismissed = false}) {
     if (dismissed) _qrDismissed = true;
-    _qrAll = [];
-    _qrLoaded = false;
     if (_qrFiltered.isEmpty) return;
     setState(() {
       _qrFiltered = [];
@@ -1984,6 +1979,12 @@ class _MessagesViewState extends State<MessagesView> {
       _insertAtToken(text);
       return;
     }
+
+    // El "/filtro" se queda escrito, pero esta invocación ya eligió. Sin
+    // soltar el token, una edición remota del catálogo reabriría el panel
+    // solo (hasta detrás del diálogo) y el Enter del composer se iría a él.
+    // La siguiente tecla lo vuelve a detectar en el texto, como siempre.
+    _activeTokenRange = null;
 
     showDialog(
       context: context,
@@ -3070,11 +3071,40 @@ class _QuickResponseDialogState extends State<_QuickResponseDialog> {
     if (a.kind == QrAttachKind.image) {
       return ClipRRect(
         borderRadius: BorderRadius.circular(8),
-        child: Image.network(a.url, height: 150, fit: BoxFit.cover),
+        child: Image.network(
+          a.url,
+          height: 150,
+          fit: BoxFit.cover,
+          // Con mala red la foto tarda o no llega, pero enviarla no depende de
+          // ella: el backend baja el archivo. Ni hueco que salta ni ícono roto.
+          loadingBuilder: (_, child, progress) => progress == null
+              ? child
+              : Container(
+                  height: 150,
+                  width: double.infinity,
+                  alignment: Alignment.center,
+                  color: darkBg.withValues(alpha: 0.5),
+                  child: const SizedBox(
+                    width: 20,
+                    height: 20,
+                    child: CircularProgressIndicator(strokeWidth: 2, color: primaryAqua),
+                  ),
+                ),
+          errorBuilder: (_, _, _) =>
+              _fileCard(Icons.image, 'Imagen', 'Imagen lista para enviar'),
+        ),
       );
     }
 
     final isVideo = a.kind == QrAttachKind.video;
+    return _fileCard(
+      isVideo ? Icons.videocam_rounded : Icons.description,
+      a.name.isNotEmpty ? a.name : (isVideo ? 'Video' : 'Documento'),
+      isVideo ? 'Video listo para enviar' : 'Documento listo para enviar',
+    );
+  }
+
+  Widget _fileCard(IconData icon, String name, String subtitle) {
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
@@ -3085,11 +3115,10 @@ class _QuickResponseDialogState extends State<_QuickResponseDialog> {
       ),
       child: Column(
         children: [
-          Icon(isVideo ? Icons.videocam_rounded : Icons.description,
-              size: 40, color: primaryAqua.withValues(alpha: 0.7)),
+          Icon(icon, size: 40, color: primaryAqua.withValues(alpha: 0.7)),
           const SizedBox(height: 12),
           Text(
-            a.name.isNotEmpty ? a.name : (isVideo ? 'Video' : 'Documento'),
+            name,
             style: const TextStyle(color: white, fontWeight: FontWeight.w600, fontSize: 14),
             textAlign: TextAlign.center,
             maxLines: 2,
@@ -3097,7 +3126,7 @@ class _QuickResponseDialogState extends State<_QuickResponseDialog> {
           ),
           const SizedBox(height: 4),
           Text(
-            isVideo ? 'Video listo para enviar' : 'Documento listo para enviar',
+            subtitle,
             style: TextStyle(color: lightText.withValues(alpha: 0.6), fontSize: 12),
           ),
         ],

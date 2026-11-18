@@ -19,6 +19,7 @@ import {
   doc,
   getDoc,
   getDocs,
+  orderBy,
   query,
   runTransaction,
   setDoc,
@@ -139,6 +140,20 @@ for (const root of ['accounts', 'accounts_dev']) {
       await assertSucceeds(getDoc(chat(db, S1)));
       await assertFails(getDoc(session(db, S2)));
       await assertFails(getDoc(chat(db, S2)));
+    });
+
+    // La consulta del selector "/" del composer (QuickResponsesCatalog). Una
+    // consulta se evalúa entera, no doc por doc: un `get` que pasa no prueba
+    // que el listado pase.
+    it('el restringido lista las respuestas rápidas de su sesión, no las de otra', async () => {
+      const quickResponses = (db, sid) => query(
+        collection(db, root, OWNER, 'whatsapp_sessions', sid, 'quick_responses'),
+        orderBy('order'),
+      );
+      const db = dbAs(RESTRICTED);
+      await assertSucceeds(getDocs(quickResponses(db, S1)));
+      await assertFails(getDocs(quickResponses(db, S2)));
+      await assertFails(getDocs(quickResponses(dbAs(OUTSIDER), S1)));
     });
 
     it('el restringido escribe en su sesión, no en otra', async () => {
