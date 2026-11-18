@@ -6,16 +6,52 @@ import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:crm_whatsapp/core.dart';
 import 'package:crm_whatsapp/core/utils/media_mime.dart';
+import 'package:crm_whatsapp/core/services/quick_responses_catalog.dart';
 import 'package:crm_whatsapp/core/utils/quick_response_attachment.dart';
+import 'package:crm_whatsapp/features/chat/quick_response_search.dart';
 import 'package:crm_whatsapp/features/chat/widgets/fullscreen_video.dart';
+
+/// Abre la lista de respuestas rápidas en una hoja encima de lo que haya.
+/// Es la única forma de abrirla: la usan el ⚡ de la lista de chats y el
+/// "Editar" del selector "/" del chat.
+///
+/// Con [catalog] (el de `ChatsScreen`) la lista abre al instante, sin esperar
+/// al servidor, y lo que se guarda aparece solo. [initialQuery] abre la lista
+/// ya filtrada: desde el chat, lo que el operador estaba buscando.
+///
+/// El atrás respeta el flujo: con el editor abierto vuelve a la lista; desde
+/// la lista cierra la hoja y vuelve al chat tal como estaba.
+Future<void> openQuickResponsesEditor(
+  BuildContext context, {
+  required String accountId,
+  required String sessionId,
+  QuickResponsesCatalog? catalog,
+  String initialQuery = '',
+}) {
+  return showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    backgroundColor: Colors.transparent,
+    builder: (_) => QuickResponsesPanel(
+      sessionId: sessionId,
+      accountId: accountId,
+      catalog: catalog,
+      initialQuery: initialQuery,
+    ),
+  );
+}
 
 class QuickResponsesPanel extends StatefulWidget {
   final String sessionId;
   final String accountId;
+  final QuickResponsesCatalog? catalog;
+  final String initialQuery;
 
   const QuickResponsesPanel({
     required this.sessionId,
     required this.accountId,
+    this.catalog,
+    this.initialQuery = '',
     super.key,
   });
 
@@ -74,22 +110,40 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
 
   final ImagePicker _picker = ImagePicker();
 
-  // Búsqueda en la lista
+  // Búsqueda en la lista: la misma del selector "/" del chat (título, texto y
+  // archivo, sin mayúsculas ni acentos), para que las dos encuentren lo mismo.
   String _searchQuery = '';
+  QuickResponseIndex _index = QuickResponseIndex(const []);
 
   @override
   void initState() {
     super.initState();
     _titleController = TextEditingController();
     _textController = TextEditingController();
-    _searchController = TextEditingController();
+    _searchController = TextEditingController(text: widget.initialQuery);
+    _searchQuery = widget.initialQuery;
     // Recalcular el estado de "Guardar" mientras se edita
     _titleController.addListener(_onFieldChanged);
     _textController.addListener(_onFieldChanged);
     _searchController.addListener(() {
-      setState(() => _searchQuery = _searchController.text.toLowerCase());
+      setState(() => _searchQuery = _searchController.text);
     });
+    widget.catalog?.addListener(_onCatalog);
     _loadQuickResponses();
+  }
+
+  void _setList(List<Map<String, dynamic>> list) {
+    _quickResponses = list;
+    _index = QuickResponseIndex(list);
+    _isLoading = false;
+  }
+
+  // El catálogo en vivo cambió (lo que se acaba de guardar, o lo que editó
+  // otro dispositivo).
+  void _onCatalog() {
+    final catalog = widget.catalog!;
+    if (!mounted || !catalog.loaded) return;
+    setState(() => _setList(catalog.value));
   }
 
   void _onFieldChanged() {
@@ -97,6 +151,12 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
   }
 
   Future<void> _loadQuickResponses() async {
+    // Con el catálogo ya en memoria no hay nada que esperar.
+    final catalog = widget.catalog;
+    if (catalog != null && catalog.loaded) {
+      if (mounted) setState(() => _setList(catalog.value));
+      return;
+    }
     try {
       final snapshot = await FirebaseFirestore.instance
           .collection(accountsCollection)
@@ -107,15 +167,15 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
           .orderBy('order', descending: false)
           .get();
 
-      setState(() {
-        _quickResponses = snapshot.docs
-            .map((doc) => {...doc.data(), 'id': doc.id})
-            .toList();
-        _isLoading = false;
-      });
+      // La hoja pudo cerrarse mientras esperaba; y si el catálogo llegó
+      // mientras tanto, manda él (está en vivo).
+      if (!mounted || (catalog != null && catalog.loaded)) return;
+      setState(() => _setList([
+            for (final doc in snapshot.docs) {...doc.data(), 'id': doc.id},
+          ]));
     } catch (e) {
       debugPrint('Error loading quick responses: $e');
-      setState(() => _isLoading = false);
+      if (mounted) setState(() => _isLoading = false);
     }
   }
 
@@ -512,6 +572,7 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
     // se borra. Con un guardado en vuelo no se toca, porque el doc puede estar
     // apuntándole ya.
     if (!_isSaving) _discardStaged();
+    widget.catalog?.removeListener(_onCatalog);
     _titleController.dispose();
     _textController.dispose();
     _searchController.dispose();
@@ -523,16 +584,27 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
     // Sheet alto para sensación full-screen estilo iOS, con la identidad
     // visual de WhatHero (fondo navy, no el negro por defecto del sheet)
     final height = MediaQuery.of(context).size.height * 0.9;
-    return Container(
-      height: height,
-      decoration: const BoxDecoration(
-        color: darkBg,
-        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: AnimatedSwitcher(
-        duration: const Duration(milliseconds: 220),
-        child: _showEditor ? _buildEditor() : _buildList(),
+    // El atrás (Android, navegador, tocar fuera de la hoja) sube un nivel:
+    // del editor a la lista, y de la lista al chat. Antes cerraba la hoja
+    // entera desde el editor y se perdía lo escrito. Mientras guarda no hace
+    // nada: cerrar el editor borraría el adjunto que el doc está por usar.
+    // (Arrastrar la hoja hacia abajo sí la cierra: es un gesto deliberado.)
+    return PopScope(
+      canPop: !_showEditor,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && _showEditor && !_isSaving) _closeEditor();
+      },
+      child: Container(
+        height: height,
+        decoration: const BoxDecoration(
+          color: darkBg,
+          borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: AnimatedSwitcher(
+          duration: const Duration(milliseconds: 220),
+          child: _showEditor ? _buildEditor() : _buildList(),
+        ),
       ),
     );
   }
@@ -676,18 +748,11 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
 
   // Construye las filas con separadores entre ellas, filtrando por búsqueda
   List<Widget> _buildResponseTiles() {
-    final filtered = _quickResponses.where((qr) {
-      final title = (qr['title'] as String? ?? '').toLowerCase();
-      final text = (qr['text'] as String? ?? '').toLowerCase();
-      // El nombre del archivo adjunto, sea documento o video: buscar
-      // "catalogo.pdf" o "demo.mp4" tiene que encontrar su respuesta.
-      final fileName = attachmentFromDoc(qr).name.toLowerCase();
-      return title.contains(_searchQuery) ||
-          text.contains(_searchQuery) ||
-          fileName.contains(_searchQuery);
-    }).toList();
+    final filtered = [
+      for (final match in _index.search(_searchQuery)) match.response,
+    ];
 
-    if (filtered.isEmpty && _searchQuery.isNotEmpty) {
+    if (filtered.isEmpty && _searchQuery.trim().isNotEmpty) {
       return [
         Padding(
           padding: const EdgeInsets.all(40),

@@ -44,6 +44,15 @@ void main() {
     expect(notified, 2);
   });
 
+  test('loaded distingue "todavía no sé" de "no hay respuestas"', () async {
+    catalog.start();
+    expect(catalog.loaded, isFalse);
+    opened.single.add(const []);
+    await pumpEventQueue();
+    expect(catalog.loaded, isTrue);
+    expect(catalog.value, isEmpty);
+  });
+
   test('start() repetido no abre un segundo listener', () {
     catalog.start();
     catalog.start();

@@ -49,13 +49,22 @@ class QuickResponsesCatalog extends ValueNotifier<List<Map<String, dynamic>>> {
   final Stream<List<Map<String, dynamic>>> Function() _listen;
   StreamSubscription<List<Map<String, dynamic>>>? _sub;
   bool _disposed = false;
+  bool _loaded = false;
+
+  /// Ya llegó al menos una versión del catálogo. Distingue "no hay
+  /// respuestas" de "todavía no sé": sin esto, la lista de Ajustes diría que
+  /// no tienes ninguna mientras carga.
+  bool get loaded => _loaded;
 
   /// Escucha si no hay un listener vivo. Idempotente: el selector lo llama en
   /// cada "/" para revivir un listener que murió por un error.
   void start() {
     if (_disposed || _sub != null) return;
     _sub = _listen().listen(
-      (list) => value = list,
+      (list) {
+        _loaded = true;
+        value = list;
+      },
       onError: (Object e) {
         // Un corte de red no llega aquí (Firestore reconecta solo): esto es
         // un permiso o una consulta inválida. Se conserva lo último conocido

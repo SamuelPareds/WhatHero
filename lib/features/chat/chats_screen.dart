@@ -133,6 +133,9 @@ class _ChatsScreenState extends State<ChatsScreen> {
   // filtra aquí sin esperar red. Vive aquí y no en MessagesView porque ésa se
   // recrea por chat. null sólo en la bienvenida.
   QuickResponsesCatalog? _quickResponses;
+  // El chat abierto se queda con el atrás si tiene algo encima (el selector
+  // "/"). Ver ChatBackHandler.
+  final ChatBackHandler _chatBack = ChatBackHandler();
 
   StreamSubscription? _statusSubscription;
   StreamSubscription? _humanAttentionSubscription;
@@ -837,6 +840,8 @@ class _ChatsScreenState extends State<ChatsScreen> {
       case BackStep.closeVault:
         setState(() => _showMediaVault = false);
       case BackStep.closeChat:
+        // Primero lo que el chat tenga abierto encima (el selector "/").
+        if (_chatBack.handle()) return;
         _closeChat();
       case BackStep.followupsBack:
         // Revisar → Campañas. En Campañas (primera ruta) no hay a dónde
@@ -1193,14 +1198,11 @@ class _ChatsScreenState extends State<ChatsScreen> {
                 IconButton(
                   icon: const Icon(Icons.flash_on, size: 20),
                   tooltip: 'Respuestas rápidas',
-                  onPressed: () => showModalBottomSheet(
-                    context: context,
-                    isScrollControlled: true,
-                    backgroundColor: Colors.transparent,
-                    builder: (_) => QuickResponsesPanel(
-                      sessionId: widget.sessionId!,
-                      accountId: widget.accountId,
-                    ),
+                  onPressed: () => openQuickResponsesEditor(
+                    context,
+                    accountId: widget.accountId,
+                    sessionId: widget.sessionId!,
+                    catalog: _quickResponses,
                   ),
                 ),
               ],
@@ -2175,6 +2177,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                       sessionKey: widget.sessionKey,
                       accountId: widget.accountId,
                       quickResponses: _quickResponses!,
+                      backHandler: _chatBack,
                       sessionAiEnabled: sessionAiEnabled,
                       sessionAiHasCredentials: sessionAiHasCredentials,
                       isCloudApi: sessionData?['provider'] == 'cloud_api',

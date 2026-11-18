@@ -61,4 +61,44 @@ void main() {
       expect(step(mobile: false, chat: true, vault: true, followups: true), BackStep.closeVault);
     });
   });
+
+  group('ChatBackHandler: el chat se queda con el atrás si tiene algo encima', () {
+    test('sin chat registrado, el atrás sigue su camino', () {
+      expect(ChatBackHandler().handle(), isFalse);
+    });
+
+    test('el chat decide: con el selector abierto lo cierra y se queda el atrás', () {
+      final handler = ChatBackHandler();
+      var open = true;
+      bool onBack() {
+        if (!open) return false;
+        open = false;
+        return true;
+      }
+
+      handler.attach(onBack);
+      expect(handler.handle(), isTrue, reason: 'cierra el selector');
+      expect(handler.handle(), isFalse, reason: 'el siguiente atrás cierra el chat');
+    });
+
+    test('al cambiar de chat, el viejo al desmontarse no borra al nuevo', () {
+      // La vista nueva se monta ANTES de que la vieja se desmonte.
+      final handler = ChatBackHandler();
+      bool oldChat() => true;
+      var newCalls = 0;
+      bool newChat() {
+        newCalls++;
+        return true;
+      }
+
+      handler.attach(oldChat);
+      handler.attach(newChat);
+      handler.detach(oldChat);
+      expect(handler.handle(), isTrue);
+      expect(newCalls, 1);
+
+      handler.detach(newChat);
+      expect(handler.handle(), isFalse);
+    });
+  });
 }

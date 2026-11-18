@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -27,8 +28,10 @@ import 'internal_timeline.dart';
 import 'jump_to_message.dart';
 import 'number_change_divider.dart';
 import 'quick_response_picker.dart';
+import 'widgets/quick_response_picker_panel.dart';
 import 'reply_collision.dart';
 import 'sticky_day_header.dart';
+import 'system_back.dart' show ChatBackHandler;
 import 'widgets/cloud_api_template_sheet.dart';
 import 'widgets/internal_message_card.dart';
 import 'widgets/message_bubble.dart';
@@ -53,6 +56,9 @@ class MessagesView extends StatefulWidget {
   // Respuestas rápidas de la sesión, ya en memoria y en vivo. Las mantiene
   // ChatsScreen: esta vista se recrea por chat y perdería el catálogo.
   final QuickResponsesCatalog quickResponses;
+  // El atrás del sistema le pregunta primero a esta vista (cierra el
+  // selector "/" abierto antes que el chat). Ver ChatBackHandler.
+  final ChatBackHandler? backHandler;
   // Master switch del auto-responder a nivel sesión (`ai_enabled` en Firestore).
   // Distinto de `sessionAiHasCredentials`: el asistente puede estar configurado
   // (con API key válida) pero apagado a propósito para no responder solo.
@@ -86,6 +92,7 @@ class MessagesView extends StatefulWidget {
     this.sessionKey,
     required this.accountId,
     required this.quickResponses,
+    this.backHandler,
     required this.sessionAiEnabled,
     required this.sessionAiHasCredentials,
     this.isCloudApi = false,
@@ -110,6 +117,31 @@ class _MessagesViewState extends State<MessagesView> {
   
   // 📌 Paginación / Infinite Scroll
   int _messageLimit = 30;
+  // La conversación se escucha con un stream por límite, no uno por build. Se
+  // creaba dentro de build, y StreamBuilder ve un stream distinto en cada
+  // rebuild: cada setState de esta vista (enviar, el modo interno, la IA…)
+  // soltaba el listener y abría otro. En web, soltarlo borra sus docs del
+  // caché, así que cada uno volvía a pedirle la conversación al servidor.
+  Stream<QuerySnapshot>? _messages;
+  int _messagesLimit = 0;
+
+  Stream<QuerySnapshot> _messagesStream() {
+    if (_messages == null || _messagesLimit != _messageLimit) {
+      _messagesLimit = _messageLimit;
+      _messages = FirebaseFirestore.instance
+          .collection(accountsCollection)
+          .doc(widget.accountId)
+          .collection('whatsapp_sessions')
+          .doc(widget.sessionId)
+          .collection('chats')
+          .doc(widget.phoneNumber)
+          .collection('messages')
+          .orderBy('timestamp', descending: true)
+          .limit(_messageLimit) // 📌 Límite dinámico: paginar o saltar lo sube
+          .snapshots();
+    }
+    return _messages!;
+  }
   bool _isLoadingMore = false;
   bool _hasMore = true;
   // Flecha flotante para volver al mensaje más reciente; visible solo cuando el
@@ -153,32 +185,14 @@ class _MessagesViewState extends State<MessagesView> {
   bool _isSending = false;
   bool _isGenerating = false;
 
-  // 📋 Selector de respuestas rápidas ("/filtro" en el composer).
-  // El panel es inline (se apila arriba del input, dentro del mismo Column) en
-  // vez de flotar en un Overlay: así queda anclado al composer aunque crezca.
-  // Con el cintillo de "respondiendo a…" o 6 líneas escritas, un panel con
-  // offset fijo terminaba tapando el propio input.
-  static const double _qrRowHeight = 44;
-  static const double _qrMaxHeight = _qrRowHeight * 4;
-
-  String _quickResponseFilter = '';
-  // El catálogo completo es `widget.quickResponses` (en memoria y en vivo,
-  // ver QuickResponsesCatalog): cada tecla sólo filtra, sin lecturas ni
-  // esperas de red.
-  // Lo que se ve ahora y cuál fila está resaltada (navegable con ↑/↓).
-  List<Map<String, dynamic>> _qrFiltered = [];
-  int _qrIndex = 0;
-  // Esc cierra el panel sin borrar el "/filtro" ya escrito; sin esta bandera
-  // la siguiente tecla lo reabriría y el Esc no serviría de nada.
-  bool _qrDismissed = false;
-  final ScrollController _qrScroll = ScrollController();
-  // Rango del token "/filtro" activo en el composer (para reemplazarlo en su
-  // sitio al insertar, sin pisar el resto del texto). Se guarda al escribir
-  // porque al tocar el panel el TextField puede perder el foco/selección.
-  TextRange? _activeTokenRange;
-
-  // Panel abierto ⇢ el teclado le pertenece (flechas, Enter, Tab, Esc).
-  bool get _qrOpen => _qrFiltered.isNotEmpty;
+  // 📋 Selector de respuestas rápidas ("/filtro" en el composer). Su estado
+  // vive en el controlador y lo pinta QuickResponsePickerPanel, que flota
+  // sobre la conversación: así una tecla, una flecha o un hover redibujan el
+  // panel y no toda esta vista (ver quick_response_picker.dart).
+  late final QuickResponsePicker _picker = QuickResponsePicker(widget.quickResponses);
+  // Deja ver un poco de conversación arriba del panel abierto: sin esa franja
+  // parecería otra pantalla.
+  static const double _qrMinConversation = 56;
 
   // Seguimiento de ventas: si este chat fue encolado por el agente, al abrirlo
   // pre-llenamos el composer con el borrador y mostramos un cintillo. true
@@ -343,16 +357,12 @@ class _MessagesViewState extends State<MessagesView> {
             .cachedTeammates(widget.accountId, widget.sessionId) ??
         const [];
     _loadTeammates();
-    widget.quickResponses.addListener(_onQuickResponsesChanged);
+    widget.backHandler?.attach(_onSystemBack);
   }
 
   @override
   void didUpdateWidget(MessagesView old) {
     super.didUpdateWidget(old);
-    if (widget.quickResponses != old.quickResponses) {
-      old.quickResponses.removeListener(_onQuickResponsesChanged);
-      widget.quickResponses.addListener(_onQuickResponsesChanged);
-    }
     // Nuevo objetivo de salto mientras el chat ya está abierto (p. ej. tocar
     // otro resultado del buscador en el mismo contacto).
     if (widget.jumpToMessageId != null &&
@@ -373,8 +383,8 @@ class _MessagesViewState extends State<MessagesView> {
         .setComposing(widget.sessionId, widget.phoneNumber, false);
     _collision.dispose();
     _scrollController.dispose();
-    widget.quickResponses.removeListener(_onQuickResponsesChanged);
-    _qrScroll.dispose();
+    widget.backHandler?.detach(_onSystemBack);
+    _picker.dispose();
     _replyDraft.dispose();
     _isFollowupChat.dispose();
     _followupScheduled.dispose();
@@ -716,6 +726,8 @@ class _MessagesViewState extends State<MessagesView> {
   Future<void> _dismissFollowupDraft() async {
     _isFollowupChat.value = false;
     _messageController.clear();
+    // Un "/" abierto quedaría apuntando a un texto que ya no está.
+    _picker.release();
     try {
       await _followupApi.decide(widget.phoneNumber, 'reject');
     } catch (e) {
@@ -781,9 +793,7 @@ class _MessagesViewState extends State<MessagesView> {
     );
     _messageController.clear();
     // clear() no dispara onChanged, así que el selector no se entera solo.
-    _activeTokenRange = null;
-    _qrDismissed = false;
-    _closeQuickResponses();
+    _picker.release();
     _clearReplyDraft();
     if (wasFollowup) _markFollowupSent();
     _scrollToNewest();
@@ -862,8 +872,7 @@ class _MessagesViewState extends State<MessagesView> {
     });
     if (on) {
       _clearReplyDraft(); // citar es hablarle al cliente
-      _activeTokenRange = null;
-      _closeQuickResponses();
+      _picker.release();
     }
     // El mismo texto cambia de significado: en modo interno no le estás
     // respondiendo al cliente (la IA no te espera, el equipo no ve
@@ -1551,6 +1560,10 @@ class _MessagesViewState extends State<MessagesView> {
         _messageController.selection = TextSelection.fromPosition(
           TextPosition(offset: text.length),
         );
+        // El texto se reemplazó sin pasar por onChanged: un "/" que estaba
+        // abierto apuntaría al texto viejo, y el Enter insertaría una
+        // plantilla encima de la sugerencia en vez de enviarla.
+        _picker.release();
       } else {
         // El backend manda `{ error, code }`. Traducimos el code a un mensaje claro.
         String? code;
@@ -1736,230 +1749,65 @@ class _MessagesViewState extends State<MessagesView> {
     });
   }
 
-  // Detecta el token "/filtro" justo antes del cursor. El "/" es válido si
-  // está al inicio del texto o precedido por un espacio/salto de línea (así
-  // "http://" o "y/o" no disparan el selector). Devuelve [inicio, cursor) o
-  // null si no hay token activo.
-  TextRange? _activeSlashToken(String text, int cursor) {
-    if (cursor < 0 || cursor > text.length) return null;
-    var i = cursor - 1;
-    while (i >= 0) {
-      final ch = text[i];
-      if (ch == ' ' || ch == '\n') return null; // espacio antes del "/" → corta
-      if (ch == '/') {
-        final prevOk = i == 0 || text[i - 1] == ' ' || text[i - 1] == '\n';
-        return prevOk ? TextRange(start: i, end: cursor) : null;
-      }
-      i--;
-    }
-    return null;
-  }
-
   void _handleQuickResponseInput(String value) {
     // Las plantillas son para el cliente; con adjunto, además, se envían.
     if (_internalMode) return;
     final sel = _messageController.selection;
     final cursor = sel.isValid ? sel.baseOffset : value.length;
-    final token = _activeSlashToken(value, cursor);
-
-    if (token == null) {
-      _activeTokenRange = null;
-      // El "/" desapareció: el próximo vuelve a abrir el panel aunque el
-      // anterior se hubiera cerrado con Esc.
-      _qrDismissed = false;
-      _closeQuickResponses();
-      return;
-    }
-
-    // Un "/" en otra posición es otra invocación: el Esc anterior no la ata.
-    if (_activeTokenRange?.start != token.start) _qrDismissed = false;
-    _activeTokenRange = token;
-    if (_qrDismissed) return; // cerrado a mano: no reaparece solo
-    _quickResponseFilter =
-        value.substring(token.start + 1, token.end).toLowerCase();
-
-    // Revive el listener si murió por un error; con uno vivo no hace nada.
-    widget.quickResponses.start();
-    _applyQuickResponseFilter();
+    _picker.composerChanged(value, cursor);
   }
 
-  // El catálogo cambió (llegó del servidor, o alguien editó una respuesta en
-  // Ajustes o en otro dispositivo). Sólo importa con el selector pedido: si el
-  // "/" se escribió antes de que llegara (web, recién abierta la sesión), el
-  // panel se abre solo ahora.
-  void _onQuickResponsesChanged() {
-    if (!mounted || _internalMode) return;
-    if (_activeTokenRange == null || _qrDismissed) return;
-    _applyQuickResponseFilter(keepSelection: true);
+  // El atrás del sistema con el selector abierto lo cierra (como Esc) y deja
+  // el chat. Dos tear-offs del mismo método son iguales (==), que es lo que
+  // compara ChatBackHandler.detach.
+  bool _onSystemBack() {
+    if (!_picker.visible) return false;
+    _picker.dismiss();
+    return true;
   }
 
-  // [keepSelection]: la lista cambió sin que el operador tocara el filtro, así
-  // que el resaltado sigue a la misma respuesta. Volver arriba haría que un
-  // Enter a mitad de ↑/↓ eligiera otra plantilla. Un filtro nuevo, en cambio,
-  // es otra lista: el resaltado vuelve arriba.
-  void _applyQuickResponseFilter({bool keepSelection = false}) {
-    final filtered =
-        filterQuickResponses(widget.quickResponses.value, _quickResponseFilter);
-    final index = keepSelection
-        ? keepHighlight(before: _qrFiltered, index: _qrIndex, after: filtered)
-        : 0;
-
-    setState(() {
-      _qrFiltered = filtered;
-      _qrIndex = index;
-    });
-    if (!keepSelection) {
-      if (_qrScroll.hasClients) _qrScroll.jumpTo(0);
-    } else {
-      // El panel puede estar recién montado: su scroll existe tras el frame.
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) _ensureQuickResponseVisible();
-      });
-    }
-  }
-
-  // `dismissed: true` sólo cuando lo cierra el usuario con Esc. El catálogo no
-  // se suelta: vive en ChatsScreen y se actualiza solo.
-  void _closeQuickResponses({bool dismissed = false}) {
-    if (dismissed) _qrDismissed = true;
-    if (_qrFiltered.isEmpty) return;
-    setState(() {
-      _qrFiltered = [];
-      _qrIndex = 0;
-    });
-  }
-
-  // ↑/↓ con vuelta al otro extremo: en una lista corta llegar al último
-  // subiendo desde el primero es más rápido que recorrerla entera.
-  void _moveQuickResponseSelection(int delta) {
-    if (_qrFiltered.isEmpty) return;
-    final len = _qrFiltered.length;
-    setState(() => _qrIndex = (_qrIndex + delta + len) % len);
-    _ensureQuickResponseVisible();
-  }
-
-  // Con filas de alto fijo, "traer a la vista" es aritmética pura: no hace
-  // falta esperar al layout ni sembrar una GlobalKey por fila.
-  void _ensureQuickResponseVisible() {
-    if (!_qrScroll.hasClients) return;
-    final top = _qrIndex * _qrRowHeight;
-    final bottom = top + _qrRowHeight;
-    final offset = _qrScroll.offset;
-    final viewport = _qrScroll.position.viewportDimension;
-
-    double? target;
-    if (top < offset) {
-      target = top;
-    } else if (bottom > offset + viewport) {
-      target = bottom - viewport;
-    }
-    if (target == null) return;
-    // jumpTo, no animateTo: mantener pulsada la flecha dispara repeticiones a
-    // ~30/s y las animaciones encoladas se sentirían como un arrastre pastoso.
-    _qrScroll.jumpTo(target.clamp(0.0, _qrScroll.position.maxScrollExtent));
-  }
-
-  // El panel vive dentro del Column del composer: al abrirse encoge la
-  // conversación en vez de flotar sobre ella. La lista de mensajes es
-  // `reverse: true`, así que el mensaje más nuevo sigue clavado abajo y no hay
-  // salto de scroll.
-  Widget _quickResponsesPanel() {
-    if (!_qrOpen) return const SizedBox.shrink();
-
-    return Container(
-      margin: const EdgeInsets.only(bottom: 8),
-      constraints: const BoxConstraints(maxHeight: _qrMaxHeight),
-      decoration: BoxDecoration(
-        color: darkBg.withValues(alpha: 0.6),
-        borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: primaryAqua.withValues(alpha: 0.2)),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: ListView.builder(
-        controller: _qrScroll,
-        padding: EdgeInsets.zero,
-        shrinkWrap: true,
-        itemExtent: _qrRowHeight,
-        itemCount: _qrFiltered.length,
-        itemBuilder: (_, idx) => _quickResponseRow(_qrFiltered[idx], idx),
-      ),
+  // "Editar" del selector: la lista de respuestas, para crear una o corregir
+  // la que se buscaba (abre ya filtrada por lo escrito). Es una hoja encima
+  // del chat: el atrás o la ✕ vuelven aquí con el composer intacto, y el
+  // selector muestra lo editado (el catálogo es en vivo).
+  Future<void> _editQuickResponses() async {
+    final query = _picker.searching ? _picker.query : _picker.filter;
+    await openQuickResponsesEditor(
+      context,
+      accountId: widget.accountId,
+      sessionId: widget.sessionId,
+      catalog: widget.quickResponses,
+      initialQuery: query.trim(),
     );
+    if (!mounted) return;
+    _inputFocusNode.requestFocus();
   }
 
-  Widget _quickResponseRow(Map<String, dynamic> qr, int idx) {
-    final selected = idx == _qrIndex;
-    final isLast = idx == _qrFiltered.length - 1;
-    final title = qr['title'] as String? ?? '';
-    // Vista previa en una línea: los saltos se aplanan para que el texto no
-    // se corte en la primera frase corta de una plantilla larga.
-    final preview = (qr['text'] as String? ?? '').replaceAll('\n', ' ').trim();
-    final attachKind = attachmentFromDoc(qr).kind;
-
-    return MouseRegion(
-      // El hover mueve el MISMO resaltado que las flechas: con dos highlights
-      // independientes no se sabría cuál se lleva el Enter.
-      onEnter: (_) {
-        if (_qrIndex != idx) setState(() => _qrIndex = idx);
-      },
-      child: InkWell(
-        // Sin foco propio: el clic no debe quitárselo al composer.
-        canRequestFocus: false,
-        onTap: () => _selectQuickResponse(qr),
-        child: Container(
-          padding: const EdgeInsets.fromLTRB(8, 4, 10, 4),
-          decoration: BoxDecoration(
-            color: selected ? primaryAqua.withValues(alpha: 0.12) : null,
-            border: Border(
-              left: BorderSide(
-                color: selected ? primaryAqua : Colors.transparent,
-                width: 2,
-              ),
-              bottom: BorderSide(
-                color: isLast ? Colors.transparent : primaryAqua.withValues(alpha: 0.1),
-              ),
+  // El selector flota sobre la conversación, pegado al composer, como en
+  // WhatsApp: el historial se queda quieto atrás. Crece con lo que haya hasta
+  // la mitad de la pantalla, dejando a la vista una franja de conversación.
+  Widget _quickResponsesOverlay() {
+    return Positioned.fill(
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final half = MediaQuery.sizeOf(context).height * 0.5;
+          final roomy = constraints.maxHeight - _qrMinConversation;
+          final minimum = math.min(
+            constraints.maxHeight,
+            QuickResponsePickerPanel.headerHeight + QuickResponsePickerPanel.rowHeight,
+          );
+          final maxHeight = math.max(minimum, math.min(half, roomy));
+          return Align(
+            alignment: Alignment.bottomCenter,
+            child: QuickResponsePickerPanel(
+              picker: _picker,
+              maxHeight: maxHeight,
+              onSelect: _selectQuickResponse,
+              onEdit: _editQuickResponses,
+              onSearchClosed: _inputFocusNode.requestFocus,
             ),
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      style: const TextStyle(color: primaryAqua, fontWeight: FontWeight.w600, fontSize: 12),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    if (preview.isNotEmpty)
-                      Padding(
-                        padding: const EdgeInsets.only(top: 2),
-                        child: Text(
-                          preview,
-                          style: TextStyle(color: lightText.withValues(alpha: 0.5), fontSize: 10),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                  ],
-                ),
-              ),
-              if (attachKind != QrAttachKind.none) ...[
-                const SizedBox(width: 4),
-                Icon(
-                  switch (attachKind) {
-                    QrAttachKind.image => Icons.image,
-                    QrAttachKind.video => Icons.videocam,
-                    QrAttachKind.document || QrAttachKind.none => Icons.description,
-                  },
-                  size: 14,
-                  color: primaryAqua.withValues(alpha: 0.6),
-                ),
-              ],
-            ],
-          ),
-        ),
+          );
+        },
       ),
     );
   }
@@ -1972,19 +1820,17 @@ class _MessagesViewState extends State<MessagesView> {
     // es lo que realmente sale.
     final attach = attachmentFromDoc(template);
 
-    _closeQuickResponses();
+    final token = _picker.token;
+    // Suelta el token también con adjunto: el "/filtro" se queda escrito, y
+    // sin soltarlo una edición remota del catálogo reabriría el panel solo
+    // (hasta detrás del diálogo) y el Enter del composer se iría a él.
+    _picker.release();
 
     // Sólo texto: no se envía, se inserta en el composer para poder editarlo.
     if (attach.isEmpty) {
-      _insertAtToken(text);
+      _insertAtToken(token, text);
       return;
     }
-
-    // El "/filtro" se queda escrito, pero esta invocación ya eligió. Sin
-    // soltar el token, una edición remota del catálogo reabriría el panel
-    // solo (hasta detrás del diálogo) y el Enter del composer se iría a él.
-    // La siguiente tecla lo vuelve a detectar en el texto, como siempre.
-    _activeTokenRange = null;
 
     showDialog(
       context: context,
@@ -2000,12 +1846,18 @@ class _MessagesViewState extends State<MessagesView> {
 
   // Reemplaza el token "/filtro" por el texto de la respuesta, conservando lo
   // que haya antes y después, y deja el cursor justo al final de lo insertado.
-  void _insertAtToken(String insert) {
+  void _insertAtToken(TextRange? saved, String insert) {
     final value = _messageController.text;
-    // Usar el token guardado al escribir; si no hay, caer al cursor/fin actual
     final sel = _messageController.selection;
     final cursor = sel.isValid ? sel.baseOffset : value.length;
-    final token = _activeTokenRange ?? _activeSlashToken(value, cursor);
+    // El token guardado al escribir (tocar el panel puede quitarle la
+    // selección al composer), si sigue señalando un "/" de este texto; si no,
+    // el que haya en el cursor.
+    final savedOk = saved != null &&
+        saved.end <= value.length &&
+        saved.start < saved.end &&
+        value[saved.start] == '/';
+    final token = savedOk ? saved : activeSlashToken(value, cursor);
     final start = token?.start ?? cursor;
     final end = token?.end ?? cursor;
 
@@ -2015,7 +1867,6 @@ class _MessagesViewState extends State<MessagesView> {
     setState(() => _messageController.text = newText);
     _messageController.selection =
         TextSelection.fromPosition(TextPosition(offset: newCursor));
-    _activeTokenRange = null;
     // Devolver el foco al composer para seguir escribiendo sin tocar nada
     _inputFocusNode.requestFocus();
   }
@@ -2209,17 +2060,7 @@ class _MessagesViewState extends State<MessagesView> {
               StickyDayHeader(
                 tracker: _dayItems,
                 child: StreamBuilder<QuerySnapshot>(
-            stream: FirebaseFirestore.instance
-                .collection(accountsCollection)
-                .doc(widget.accountId)
-                .collection('whatsapp_sessions')
-                .doc(widget.sessionId)
-                .collection('chats')
-                .doc(widget.phoneNumber)
-                .collection('messages')
-                .orderBy('timestamp', descending: true)
-                .limit(_messageLimit) // 📌 Aplicar límite dinámico
-                .snapshots(),
+            stream: _messagesStream(),
             builder: (context, snapshot) {
               if (!snapshot.hasData) return const Center(child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation<Color>(primaryAqua)));
               
@@ -2512,6 +2353,9 @@ class _MessagesViewState extends State<MessagesView> {
                 bottom: 16,
                 child: _scrollToBottomButton(),
               ),
+              // Selector de respuestas rápidas ("/"): flota encima de todo,
+              // pegado al composer. Sin "/" activo no pinta nada.
+              _quickResponsesOverlay(),
             ],
           ),
           ),
@@ -2626,9 +2470,6 @@ class _MessagesViewState extends State<MessagesView> {
                           );
                         },
                       ),
-                    // Selector de respuestas rápidas ("/"): arriba de todo,
-                    // pegado al composer y navegable con ↑/↓ + Enter.
-                    _quickResponsesPanel(),
                     // Cintillo del agente de seguimiento: aparece cuando el chat
                     // trae un borrador encolado. Comunica que el texto del
                     // composer es una propuesta editable, y ofrece descartarla.
@@ -2823,27 +2664,32 @@ class _MessagesViewState extends State<MessagesView> {
 
                           // Con el selector de respuestas rápidas abierto, el
                           // teclado le pertenece a él.
-                          if (_qrOpen) {
-                            if (isPressOrRepeat && key == LogicalKeyboardKey.arrowDown) {
-                              _moveQuickResponseSelection(1);
-                              return KeyEventResult.handled;
-                            }
-                            if (isPressOrRepeat && key == LogicalKeyboardKey.arrowUp) {
-                              _moveQuickResponseSelection(-1);
-                              return KeyEventResult.handled;
-                            }
+                          if (_picker.visible) {
                             if (isPress && key == LogicalKeyboardKey.escape) {
                               // Cierra el panel pero deja el "/filtro" escrito:
                               // si de verdad querías mandar ese texto, Enter ya
                               // lo envía en vez de elegir una plantilla.
-                              _closeQuickResponses(dismissed: true);
+                              _picker.dismiss();
                               return KeyEventResult.handled;
                             }
-                            if (isPress &&
-                                (key == LogicalKeyboardKey.tab ||
-                                    (key == LogicalKeyboardKey.enter && !shift))) {
-                              _selectQuickResponse(_qrFiltered[_qrIndex]);
-                              return KeyEventResult.handled;
+                            // Las flechas, el Tab y el Enter sólo con filas: un
+                            // buscador sin resultados no se traga el Enter.
+                            final match = _picker.highlighted;
+                            if (match != null) {
+                              if (isPressOrRepeat && key == LogicalKeyboardKey.arrowDown) {
+                                _picker.move(1);
+                                return KeyEventResult.handled;
+                              }
+                              if (isPressOrRepeat && key == LogicalKeyboardKey.arrowUp) {
+                                _picker.move(-1);
+                                return KeyEventResult.handled;
+                              }
+                              if (isPress &&
+                                  (key == LogicalKeyboardKey.tab ||
+                                      (key == LogicalKeyboardKey.enter && !shift))) {
+                                _selectQuickResponse(match.response);
+                                return KeyEventResult.handled;
+                              }
                             }
                           }
 

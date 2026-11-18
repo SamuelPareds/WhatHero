@@ -326,20 +326,41 @@ Por socket, el toast "✓ Archivo enviado" salía apenas se emitía, y si el bac
 
 ---
 
-## ⚡ Respuestas rápidas: el catálogo vive en memoria
+## ⚡ Respuestas rápidas (el selector "/")
 
+### El catálogo vive en memoria
 Con mala red, el selector `/` del composer tardaba en aparecer. Cada apertura hacía un `.get()`, y el `.get()` por defecto **espera al servidor aunque el caché tenga los docs**. Además, al cerrarse el selector se tiraba el catálogo, así que el viaje (y N lecturas facturadas) se pagaba en cada `/`. La persistencia de Firestore ya estaba activa en móvil: el problema era no usarla.
 
-- **`QuickResponsesCatalog`** (`lib/core/services/quick_responses_catalog.dart`) es un listener sobre `quick_responses.orderBy('order')`. **Su dueño es `ChatsScreen`**, que hay una por sesión. Arranca al abrir la sesión, no al primer `/`: el catálogo llega mientras el operador lee la lista. `MessagesView` se recrea por chat y sólo filtra lo que ya está en memoria.
+- **`QuickResponsesCatalog`** (`lib/core/services/quick_responses_catalog.dart`) es un listener sobre `quick_responses.orderBy('order')`. **Su dueño es `ChatsScreen`**, que hay una por sesión. Arranca al abrir la sesión, no al primer `/`: el catálogo llega mientras el operador lee la lista. `MessagesView` se recrea por chat y sólo filtra lo que ya está en memoria. `loaded` distingue "no hay respuestas" de "todavía no llegó".
 - **En móvil funciona sin red**, también en arranque en frío: el primer snapshot sale del caché persistente. En web hay una carga por sesión abierta, en segundo plano. Las ediciones de Ajustes, de otro operador o de otro dispositivo llegan solas.
 - **Costo:** N lecturas por sesión abierta + 1 por doc cambiado, en vez de N por cada `/`.
-- **Sin `holdCacheUntilServer`, a propósito.** La lista de chats lo necesita porque su caché es un subconjunto que dejó otro listener. Aquí la única consulta sobre `quick_responses` es la colección entera (este listener y el `.get()` de Ajustes): el caché es la lista completa, a lo más un poco vieja. **Una consulta filtrada nueva sobre `quick_responses` rompe esa garantía**, y el selector podría abrir con sólo una parte.
+- **Sin `holdCacheUntilServer`, a propósito.** La lista de chats lo necesita porque su caché es un subconjunto que dejó otro listener. Aquí la única consulta sobre `quick_responses` es la colección entera (este listener y el `.get()` de respaldo de Ajustes): el caché es la lista completa, a lo más un poco vieja. **Una consulta filtrada nueva sobre `quick_responses` rompe esa garantía**, y el selector podría abrir con sólo una parte.
 - **Sin persistencia en web, también a propósito:** sería un cambio global (todos los listeners, IndexedDB, varias pestañas) y llevaría la trampa del caché parcial a cada lista.
-- **El resaltado sigue al mismo `id`** cuando el catálogo cambia con el panel abierto (`keepHighlight`, `lib/features/chat/quick_response_picker.dart`, tests en `test/quick_response_picker_test.dart`). Volver arriba haría que un Enter a mitad de ↑/↓ eligiera otra plantilla. Sólo un filtro nuevo vuelve el resaltado arriba.
-- **Elegir una respuesta con adjunto suelta el token.** El `/filtro` se queda escrito, y sin soltarlo una edición remota reabría el panel sola, detrás del diálogo, y el Enter del composer se iba al selector.
 - **Si el listener muere por un error** (permisos), se loguea `[QuickResponses]`, se conserva lo último y el siguiente `/` lo reabre. Un corte de red no es un error de listener: Firestore reconecta solo.
-- La vista previa de imagen del diálogo de envío cae a la ficha de archivo si la foto no carga: el envío no la necesita (el backend baja el archivo).
 - La regla del listado vive en `rules-tests/` (*el restringido lista las respuestas rápidas de su sesión*).
+
+### Buscar sin acordarse del título
+Con muchas respuestas nadie se acuerda del título exacto. **La búsqueda mira el título, el texto y el nombre del archivo adjunto, sin mayúsculas ni acentos** (también los combinados de un texto NFD, y la ñ como n). Vive en `quick_response_search.dart` (tests en `test/quick_response_search_test.dart`) y la usan los tres lugares: el `/`, el buscador del panel y la lista de Ajustes. Si una se separa, el operador encuentra algo en un lado y en el otro no.
+- **El `/` también busca en el contenido, con las del título primero.** El Enter de siempre (`/gra` + Enter → "Gracias") sigue eligiendo lo mismo, y `/anticipo` encuentra la respuesta que lo menciona aunque se llame "Promo".
+- **El buscador del panel (🔍) admite frases**: el token `/` termina en el primer espacio. Abre con lo ya escrito después del `/`. Los espacios y saltos de línea del texto guardado no rompen una frase.
+- **Una fila encontrada por su contenido muestra el pedazo que coincidió** (`previewSnippet`), resaltado. Sin eso mostraría el saludo del inicio y nadie entendería por qué apareció.
+- Con el `/` a secas, un filtro sin resultados no abre el panel (no estorba a quien escribe un mensaje que empieza con `/`). Con el buscador abierto sí se queda, y dice que no hay nada.
+
+### El panel flota encima de la conversación
+Como en WhatsApp: **el historial se queda quieto atrás** en vez de encogerse. Va en el `Stack` de la conversación, pegado abajo, así que sigue al composer aunque crezca (6 líneas, "respondiendo a…", la presencia del equipo) sin un offset fijo. Crece con lo que haya **hasta la mitad de la pantalla**, dejando 56 px de conversación a la vista (`_quickResponsesOverlay`). Con el teclado del celular abierto eso es casi todo el espacio libre.
+- **El estado vive en `QuickResponsePicker`** (`quick_response_picker.dart`, tests en `test/quick_response_picker_test.dart`) y lo pinta `QuickResponsePickerPanel` (`widgets/quick_response_picker_panel.dart`, tests en `test/quick_response_picker_panel_test.dart`). Antes cada tecla, flecha y hover era un `setState` de `MessagesView` entero. **No volver a meter ese estado en `MessagesView`.**
+- **El resaltado sigue al mismo `id`** cuando el catálogo cambia con el panel abierto (`keepHighlight`). Volver arriba haría que un Enter a mitad de ↑/↓ eligiera otra plantilla. Sólo un filtro o una búsqueda nuevos vuelven arriba.
+- **Elegir, enviar, pasar a modo interno o reemplazar el texto del composer sueltan el token** (`release`). Cuidado con lo que cambia el texto sin pasar por `onChanged`: "Sugerir respuesta con IA" y "Descartar" del borrador de seguimiento dejaban el `/` abierto apuntando al texto viejo, y el Enter insertaba una plantilla encima de la sugerencia. **Un camino nuevo que reemplace el texto del composer llama a `_picker.release()`.**
+- **El panel absorbe sus toques**: la conversación cierra el teclado con un toque en cualquier parte vacía, y un toque en el encabezado no debe.
+- **Las flechas, el Tab y el Enter son del selector sólo si hay filas**: un buscador sin resultados no se traga el Enter.
+- La vista previa de imagen del diálogo de envío (respuesta con adjunto) cae a la ficha de archivo si la foto no carga: el envío no la necesita (el backend baja el archivo).
+
+### "Editar" y el atrás
+"Editar" abre la lista de respuestas (`openQuickResponsesEditor`, la única forma de abrirla: también la usa el ⚡) **ya filtrada por lo que se estaba buscando**, con el catálogo en memoria (abre al instante). Al volver, el composer está intacto y el selector muestra lo editado.
+- **El atrás sube un nivel:** editor → lista → chat. El editor no se cerraba con el atrás: la hoja entera se iba y se perdía lo escrito. Mientras guarda no hace nada (cerrar el editor borraría el adjunto que el doc está por usar). Arrastrar la hoja hacia abajo sí la cierra entera.
+- **Con el selector abierto, el primer atrás lo cierra (como Esc)** y el chat sigue ahí. No es otro `PopScope`: `ChatsScreen` le pregunta a `ChatBackHandler` (`system_back.dart`) cuando el paso es cerrar el chat. La vista nueva se registra antes de que la vieja se desmonte, y la vieja sólo se borra si sigue siendo la registrada. En escritorio sin revisión detrás, el atrás del navegador sigue saliendo como siempre (ahí está Esc).
+
+**Fase 2 (no está hecho):** crear una respuesta nueva directo desde "Ninguna respuesta tiene «…»", y editar la resaltada en un gesto (hoy "Editar" abre la lista filtrada y hay que tocarla).
 
 ---
 
@@ -406,6 +427,7 @@ Al pasar de una sesión a otra desde *Mis Cuentas*, la lista aparecía medio seg
 La lista creaba su stream en `build()`. `StreamBuilder` ve un stream distinto en cada rebuild y se re-suscribe: cada tecla del buscador, cada chat abierto, cada cambio de filtro. En web, soltar el listener borra sus docs del caché, así que cada re-suscripción volvía a empezar del caché parcial y a pedirle al servidor la colección entera.
 - **La lista se escucha una sola vez, en `initState`** (`_listenChats`), y se pinta con un `ValueListenableBuilder` sobre `_chats`. No con un `StreamBuilder` sobre un stream guardado: `_buildChatsList()` se monta en dos ramas (móvil / escritorio) y al cruzar los 600 px se monta de nuevo, y un stream no se puede escuchar dos veces.
 - **El badge de *Mis Cuentas*** (`_PendingChatsBadge`) crea su stream en `initState` por lo mismo. Tiene `didUpdateWidget` porque las tarjetas no llevan key y una puede reusarse para otra sesión.
+- **La conversación (`MessagesView`) también:** su stream se creaba en `build`, y cada `setState` de la vista (enviar, el modo interno, la IA, el selector `/` en cada tecla) soltaba el listener de los mensajes y abría otro. Ahora `_messagesStream()` lo cachea por límite: sólo paginar o saltar a un mensaje (que suben `_messageLimit`) abren uno nuevo.
 - Quedan streams de un solo doc creados en `build` (el doc de la sesión en el AppBar, el del chat abierto). No parpadean porque ese doc ya vive en el caché de otro listener. Una lista nueva va como `_chats`.
 
 ---
