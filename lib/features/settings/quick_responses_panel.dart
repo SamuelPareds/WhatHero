@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
@@ -6,8 +7,11 @@ import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:crm_whatsapp/core.dart';
 import 'package:crm_whatsapp/core/utils/media_mime.dart';
+import 'package:crm_whatsapp/core/services/account_context_service.dart';
 import 'package:crm_whatsapp/core/services/quick_responses_catalog.dart';
 import 'package:crm_whatsapp/core/utils/quick_response_attachment.dart';
+import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
+import 'package:crm_whatsapp/features/settings/share_quick_responses_sheet.dart';
 import 'package:crm_whatsapp/features/chat/quick_response_search.dart';
 import 'package:crm_whatsapp/features/chat/widgets/fullscreen_video.dart';
 
@@ -15,9 +19,12 @@ import 'package:crm_whatsapp/features/chat/widgets/fullscreen_video.dart';
 /// Es la única forma de abrirla: la usan el ⚡ de la lista de chats y el
 /// "Editar" del selector "/" del chat.
 ///
-/// Con [catalog] (el de `ChatsScreen`) la lista abre al instante, sin esperar
-/// al servidor, y lo que se guarda aparece solo. [initialQuery] abre la lista
-/// ya filtrada: desde el chat, lo que el operador estaba buscando.
+/// [catalog] es el de `ChatsScreen`: la lista abre al instante, sin esperar al
+/// servidor, y lo que se guarda aparece solo. Es obligatorio porque también
+/// dice DÓNDE viven hoy las respuestas de la línea (las suyas o un catálogo
+/// compartido con otras líneas): sin él, el editor escribiría en una ruta
+/// armada a mano. [initialQuery] abre la lista ya filtrada: desde el chat, lo
+/// que el operador estaba buscando.
 ///
 /// El atrás respeta el flujo: con el editor abierto vuelve a la lista; desde
 /// la lista cierra la hoja y vuelve al chat tal como estaba.
@@ -25,7 +32,7 @@ Future<void> openQuickResponsesEditor(
   BuildContext context, {
   required String accountId,
   required String sessionId,
-  QuickResponsesCatalog? catalog,
+  required QuickResponsesCatalog catalog,
   String initialQuery = '',
 }) {
   return showModalBottomSheet<void>(
@@ -44,13 +51,13 @@ Future<void> openQuickResponsesEditor(
 class QuickResponsesPanel extends StatefulWidget {
   final String sessionId;
   final String accountId;
-  final QuickResponsesCatalog? catalog;
+  final QuickResponsesCatalog catalog;
   final String initialQuery;
 
   const QuickResponsesPanel({
     required this.sessionId,
     required this.accountId,
-    this.catalog,
+    required this.catalog,
     this.initialQuery = '',
     super.key,
   });
@@ -108,6 +115,18 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
   // falta antes de guardar porque va en el path del archivo.
   String _docId = '';
 
+  // Dónde se lee y se escribe: las respuestas propias de la línea o el
+  // catálogo que comparte. Se fija al abrir, y el editor sólo escribe aquí.
+  late QuickResponsesLocation _at;
+  // El owner compartió (o dejó de compartir) con el editor abierto: lo que se
+  // está editando vive ahora en otra parte. No se guarda, porque un adjunto
+  // ya subido quedó en la carpeta vieja y la colección vieja ya no acepta
+  // escrituras; al volver a la lista se abre la nueva.
+  bool _moved = false;
+  // Cuántas líneas usan el catálogo, para un miembro restringido que no las
+  // ve todas. null = no hace falta (o todavía no llegó).
+  int? _catalogSize;
+
   final ImagePicker _picker = ImagePicker();
 
   // Búsqueda en la lista: la misma del selector "/" del chat (título, texto y
@@ -128,8 +147,46 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
     _searchController.addListener(() {
       setState(() => _searchQuery = _searchController.text);
     });
-    widget.catalog?.addListener(_onCatalog);
+    _at = widget.catalog.location;
+    widget.catalog.addListener(_onCatalog);
+    // Revive el listener si murió por un error (el "/" hace lo mismo).
+    widget.catalog.start();
     _loadQuickResponses();
+    _loadCatalogSize();
+  }
+
+  // Sólo para quien no ve todas las líneas: el owner y el acceso total ya las
+  // tienen en `catalog.lines`.
+  Future<void> _loadCatalogSize() async {
+    final doc = _at.catalogDoc;
+    if (doc == null || AccountContextService().hasAllSessionsAccess) return;
+    final at = _at;
+    try {
+      final snap = await doc.get();
+      final ids = snap.data()?['sessionIds'];
+      if (mounted && at == _at) setState(() => _catalogSize = ids is List ? ids.length : null);
+    } catch (e) {
+      debugPrint('[QuickResponses] No se pudo leer el catálogo compartido: $e');
+    }
+  }
+
+  // Las respuestas se mudaron y no hay nada a medio editar: se pasa a mostrar
+  // las de su nuevo lugar.
+  void _adoptLocation() {
+    final catalog = widget.catalog;
+    setState(() {
+      _at = catalog.location;
+      _moved = false;
+      _catalogSize = null;
+      if (catalog.loaded) {
+        _setList(catalog.value);
+      } else {
+        _quickResponses = [];
+        _index = QuickResponseIndex(const []);
+        _isLoading = true;
+      }
+    });
+    _loadCatalogSize();
   }
 
   void _setList(List<Map<String, dynamic>> list) {
@@ -141,8 +198,17 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
   // El catálogo en vivo cambió (lo que se acaba de guardar, o lo que editó
   // otro dispositivo).
   void _onCatalog() {
-    final catalog = widget.catalog!;
-    if (!mounted || !catalog.loaded) return;
+    final catalog = widget.catalog;
+    if (!mounted) return;
+    if (catalog.location != _at) {
+      if (!_showEditor) {
+        _adoptLocation();
+      } else if (!_moved) {
+        setState(() => _moved = true);
+      }
+      return;
+    }
+    if (!catalog.loaded) return;
     setState(() => _setList(catalog.value));
   }
 
@@ -153,23 +219,18 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
   Future<void> _loadQuickResponses() async {
     // Con el catálogo ya en memoria no hay nada que esperar.
     final catalog = widget.catalog;
-    if (catalog != null && catalog.loaded) {
+    if (catalog.loaded && catalog.location == _at) {
       if (mounted) setState(() => _setList(catalog.value));
       return;
     }
+    final at = _at;
     try {
-      final snapshot = await FirebaseFirestore.instance
-          .collection(accountsCollection)
-          .doc(widget.accountId)
-          .collection('whatsapp_sessions')
-          .doc(widget.sessionId)
-          .collection('quick_responses')
-          .orderBy('order', descending: false)
-          .get();
+      final snapshot = await at.collection.orderBy('order', descending: false).get();
 
-      // La hoja pudo cerrarse mientras esperaba; y si el catálogo llegó
-      // mientras tanto, manda él (está en vivo).
-      if (!mounted || (catalog != null && catalog.loaded)) return;
+      // La hoja pudo cerrarse mientras esperaba; si el catálogo llegó mientras
+      // tanto manda él (está en vivo), y si las respuestas se mudaron esto es
+      // de la lista vieja.
+      if (!mounted || catalog.loaded || at != _at) return;
       setState(() => _setList([
             for (final doc in snapshot.docs) {...doc.data(), 'id': doc.id},
           ]));
@@ -179,14 +240,8 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
     }
   }
 
-  // Referencia a la colección de respuestas rápidas de esta sesión
-  CollectionReference<Map<String, dynamic>> get _collectionRef =>
-      FirebaseFirestore.instance
-          .collection(accountsCollection)
-          .doc(widget.accountId)
-          .collection('whatsapp_sessions')
-          .doc(widget.sessionId)
-          .collection('quick_responses');
+  // La colección donde viven hoy: las de la línea o el catálogo compartido.
+  CollectionReference<Map<String, dynamic>> get _collectionRef => _at.collection;
 
   // Abre el editor: con qr=null crea una nueva; con qr edita la existente
   void _openEditor([Map<String, dynamic>? qr]) {
@@ -226,11 +281,13 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
       _attach = QrAttachment.none;
       _pickedBytes = null;
     });
+    if (_moved) _adoptLocation();
   }
 
   // Guardar habilitado solo si es válido y (al editar) hay cambios reales.
   // Así "si no hay cambios, no pasa nada" → el botón queda inactivo.
   bool get _canSave {
+    if (_moved) return false;
     // Mientras el adjunto sube todavía no hay URL que guardar.
     if (_uploadTask != null) return false;
     final title = _titleController.text.trim();
@@ -248,14 +305,14 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
   // uno fijo por respuesta porque el archivo se sube al elegirlo, antes de
   // "Guardar": sobre el path fijo pisaría el que la respuesta guardada está
   // usando, y "Cancelar" la dejaría rota. El reemplazado se borra al guardar
-  // (orphanAttachmentUrls). Usa accountsCollection para respetar las
-  // storage.rules (accounts/... en prod, accounts_dev/... en desarrollo).
+  // (orphanAttachmentUrls). La carpeta sale de la ubicación (la de la línea o
+  // la del catálogo compartido, que vive fuera de la carpeta de la sesión
+  // para que eliminar una línea no se lleve los adjuntos de las demás).
   //
   // La extensión es la del archivo real: si fuera fija, un png subido desde la
   // web quedaría servido como .jpg y un video como un archivo sin tipo.
   Reference _attachRef(String ext) => FirebaseStorage.instance.ref(
-        '$accountsCollection/${widget.accountId}/whatsapp_sessions/'
-        '${widget.sessionId}/quick_responses/'
+        '${_at.storageFolder}/'
         '$_docId-${DateTime.now().millisecondsSinceEpoch}.${ext.isNotEmpty ? ext : 'bin'}',
       );
 
@@ -434,7 +491,16 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
     });
   }
 
+  // Lo que se editaba ya no vive donde el editor iba a escribir.
+  bool _guardMoved() {
+    if (!_moved && widget.catalog.location == _at) return false;
+    if (!_moved) setState(() => _moved = true);
+    _toast('Las respuestas de esta línea acaban de cambiar de lugar. Cancela y vuelve a abrirla.');
+    return true;
+  }
+
   Future<void> _saveQuickResponse() async {
+    if (_guardMoved()) return;
     final title = _titleController.text.trim();
     final text = _textController.text.trim();
 
@@ -517,7 +583,7 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
   // Confirma antes de borrar (acción destructiva, estilo WhatsApp)
   Future<void> _confirmDelete() async {
     final id = _editingId;
-    if (id == null) return;
+    if (id == null || _guardMoved()) return;
 
     final confirmed = await showDialog<bool>(
       context: context,
@@ -572,7 +638,7 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
     // se borra. Con un guardado en vuelo no se toca, porque el doc puede estar
     // apuntándole ya.
     if (!_isSaving) _discardStaged();
-    widget.catalog?.removeListener(_onCatalog);
+    widget.catalog.removeListener(_onCatalog);
     _titleController.dispose();
     _textController.dispose();
     _searchController.dispose();
@@ -646,6 +712,7 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
           ),
         ),
         Divider(color: primaryAqua.withValues(alpha: 0.1), height: 1),
+        _shareStrip(),
         Expanded(
           child: _isLoading
               ? const Center(child: CircularProgressIndicator())
@@ -695,6 +762,84 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
           ),
           contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
         ),
+      ),
+    );
+  }
+
+  // ──────────────────────── Compartir con otras líneas ────────────────────────
+
+  // «A» y «B»: con quién comparte esta línea. Vacío si no comparte (un
+  // catálogo de una sola línea cuenta como sin compartir).
+  String _sharedLabel(List<QuickResponsesLine> lines) {
+    final others = sharedLines(_at, widget.sessionId, lines);
+    final size = _catalogSize;
+    final hidden = size == null ? 0 : math.max(0, size - 1 - others.length);
+    return sharedWithLabel([for (final l in others) l.name], hidden: hidden);
+  }
+
+  // Arriba de la lista: con quién se comparte, y para el owner la entrada a
+  // compartir. También con la lista vacía: una línea nueva es justo la que
+  // quiere usar las respuestas de otra.
+  Widget _shareStrip() {
+    return ValueListenableBuilder<List<QuickResponsesLine>>(
+      valueListenable: widget.catalog.lines,
+      builder: (context, lines, _) {
+        final label = _sharedLabel(lines);
+        final isOwner = AccountContextService().isOwner;
+        final hasOtherLines = lines.any((l) => l.id != widget.sessionId);
+        if (label.isEmpty && !(isOwner && hasOtherLines)) return const SizedBox.shrink();
+        return Padding(
+          padding: const EdgeInsets.fromLTRB(16, 8, 8, 0),
+          child: Row(
+            children: [
+              Icon(label.isEmpty ? Icons.link_off : Icons.link, size: 18, color: primaryAqua),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  label.isEmpty ? 'Úsalas también en tus otras líneas' : 'Compartidas con $label',
+                  style: const TextStyle(color: lightText, fontSize: 13),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (isOwner)
+                TextButton(
+                  onPressed: () => showShareQuickResponsesSheet(
+                    context,
+                    accountId: widget.accountId,
+                    sessionId: widget.sessionId,
+                    catalog: widget.catalog,
+                  ),
+                  child: Text(
+                    label.isEmpty ? 'Compartir' : 'Gestionar',
+                    style: const TextStyle(color: primaryAqua, fontWeight: FontWeight.w600),
+                  ),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _notice(IconData icon, String text, {Color color = primaryAqua}) {
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.08),
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: color.withValues(alpha: 0.25)),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(icon, size: 16, color: color),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(text, style: const TextStyle(color: lightText, fontSize: 13, height: 1.35)),
+          ),
+        ],
       ),
     );
   }
@@ -934,6 +1079,23 @@ class _QuickResponsesPanelState extends State<QuickResponsesPanel> {
           ),
         ),
         Divider(color: primaryAqua.withValues(alpha: 0.1), height: 1),
+        if (_moved)
+          _notice(
+            Icons.sync_problem,
+            'Las respuestas de esta línea se acaban de compartir o de dejar de '
+            'compartir. Cancela y vuelve a abrir la respuesta para editarla '
+            'donde vive ahora.',
+            color: Colors.orangeAccent,
+          )
+        else
+          ValueListenableBuilder<List<QuickResponsesLine>>(
+            valueListenable: widget.catalog.lines,
+            builder: (context, lines, _) {
+              final label = _sharedLabel(lines);
+              if (label.isEmpty) return const SizedBox.shrink();
+              return _notice(Icons.link, 'Compartida: el cambio se ve también en $label.');
+            },
+          ),
         Expanded(
           child: SingleChildScrollView(
             padding: EdgeInsets.fromLTRB(

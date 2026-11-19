@@ -49,6 +49,12 @@ import {
   resumeSessionDeletions,
 } from './src/services/sessionDeletion';
 import {
+  shareQuickResponses,
+  unshareQuickResponses,
+  detachSessionFromCatalog,
+  resumeQuickResponseCatalogs,
+} from './src/services/quickResponseCatalogService';
+import {
   type LinkIntent,
   type RejectReason,
   type TargetDecision,
@@ -510,6 +516,9 @@ async function dropEmptySessionDoc(accountId: string, sessionId: string): Promis
     if (s.accountId === accountId && s.sessionId === sessionId) await logoutAndForget(key, 'number_moved');
   }
   try {
+    // Si compartía respuestas rápidas, el catálogo no puede quedar apuntando a
+    // un doc que ya no existe. Las demás líneas las conservan.
+    await detachSessionFromCatalog(accountId, sessionId, 'keep');
     await db.recursiveDelete(
       db.collection(ACCOUNTS_COLLECTION).doc(accountId).collection('whatsapp_sessions').doc(sessionId),
     );
@@ -1719,8 +1728,12 @@ app.post('/sessions/delete', express.json(), verifyHttpAuth(), async (req, res) 
     if (!(await isAccountOwner(req.auth!.uid, accountId))) {
       return res.status(403).json({ error: 'Sólo el owner puede eliminar una sesión' });
     }
+    // Respuestas rápidas compartidas con otras líneas: por defecto se quedan en
+    // ellas. Sólo un 'delete' explícito las borra también allá (las apps viejas
+    // no mandan el campo).
+    const quickResponses = req.body.quickResponses === 'delete' ? 'delete' : 'keep';
 
-    const result = await requestSessionDeletion(accountId, sessionId, req.auth!.uid);
+    const result = await requestSessionDeletion(accountId, sessionId, req.auth!.uid, quickResponses);
     if (result === 'missing') {
       return res.status(404).json({ error: 'La sesión no existe' });
     }
@@ -1728,6 +1741,56 @@ app.post('/sessions/delete', express.json(), verifyHttpAuth(), async (req, res) 
   } catch (error) {
     console.error('[/sessions/delete] Error:', error);
     res.status(500).json({ error: 'No se pudo eliminar la sesión' });
+  }
+});
+
+// Respuestas rápidas compartidas entre líneas. Sólo el owner: el cambio toca a
+// varias líneas a la vez. Con `dryRun` devuelve el plan (qué se junta, qué se
+// repite, cuántos dispositivos no lo verán) sin escribir nada. Ver
+// services/quickResponseCatalogService.ts.
+app.post('/quick-responses/share', express.json(), verifyHttpAuth(), async (req, res) => {
+  try {
+    const { accountId, fromSessionId, sessionIds, dryRun } = req.body || {};
+    if (
+      !SESSION_ID_RE.test(String(fromSessionId)) ||
+      !Array.isArray(sessionIds) ||
+      sessionIds.length === 0 ||
+      sessionIds.length > 20 ||
+      !sessionIds.every((id: unknown) => SESSION_ID_RE.test(String(id)))
+    ) {
+      return res.status(400).json({ error: 'Faltan fromSessionId o sessionIds' });
+    }
+    if (!(await isAccountOwner(req.auth!.uid, accountId))) {
+      return res.status(403).json({ error: 'Sólo el owner comparte respuestas rápidas entre líneas' });
+    }
+    const result = await shareQuickResponses({
+      accountId,
+      fromSessionId: String(fromSessionId),
+      sessionIds: sessionIds.map(String),
+      byUid: req.auth!.uid,
+      dryRun: dryRun === true,
+    });
+    res.status(result.ok ? 200 : 409).json(result);
+  } catch (error) {
+    console.error('[/quick-responses/share] Error:', error);
+    res.status(500).json({ error: 'No se pudieron compartir las respuestas rápidas' });
+  }
+});
+
+app.post('/quick-responses/unshare', express.json(), verifyHttpAuth(), async (req, res) => {
+  try {
+    const { accountId, sessionId } = req.body || {};
+    if (!SESSION_ID_RE.test(String(sessionId))) {
+      return res.status(400).json({ error: 'Falta sessionId' });
+    }
+    if (!(await isAccountOwner(req.auth!.uid, accountId))) {
+      return res.status(403).json({ error: 'Sólo el owner deja de compartir respuestas rápidas' });
+    }
+    const result = await unshareQuickResponses({ accountId, sessionId: String(sessionId), byUid: req.auth!.uid });
+    res.status(result.ok ? 200 : 409).json(result);
+  } catch (error) {
+    console.error('[/quick-responses/unshare] Error:', error);
+    res.status(500).json({ error: 'No se pudo dejar de compartir' });
   }
 });
 
@@ -3853,7 +3916,14 @@ httpServer.listen(PORT, async () => {
   void resumeSessionDeletions(tombstones).catch((error) => {
     console.error('[Eliminar] No se pudieron retomar los borrados pendientes:', error);
   });
-  startSupervisorLoops(() => resumeSessionDeletions());
+  // Respuestas rápidas compartidas: copias que un reinicio cortó y catálogos
+  // que se quedaron sin líneas. Ahora y en cada barrido.
+  void resumeQuickResponseCatalogs().catch((error) => {
+    console.error('[QR compartidas] No se pudieron retomar los catálogos:', error);
+  });
+  startSupervisorLoops(() =>
+    Promise.all([resumeSessionDeletions(), resumeQuickResponseCatalogs()]),
+  );
 
   // Setup cron for reminders (checks every minute)
   cron.schedule('* * * * *', () => {

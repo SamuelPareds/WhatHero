@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:crm_whatsapp/core/services/quick_responses_catalog.dart';
+import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
 import 'package:crm_whatsapp/features/chat/quick_response_picker.dart';
 import 'package:crm_whatsapp/features/chat/widgets/quick_response_picker_panel.dart';
 import 'package:flutter/material.dart';
@@ -11,6 +12,8 @@ typedef Catalog = List<Map<String, dynamic>>;
 
 Map<String, dynamic> qr(String id, String title, [String text = '']) =>
     {'id': id, 'title': title, 'text': text};
+
+final testLocation = QuickResponsesLocation.forSession(accountId: 'acc', sessionId: '5215500000001', root: 'accounts');
 
 void main() {
   late StreamController<Catalog> source;
@@ -50,7 +53,7 @@ void main() {
 
   setUp(() {
     source = StreamController<Catalog>();
-    catalog = QuickResponsesCatalog(() => source.stream)..start();
+    catalog = QuickResponsesCatalog(testLocation, (_) => source.stream)..start();
     picker = QuickResponsePicker(catalog);
     selected = [];
     edits = 0;

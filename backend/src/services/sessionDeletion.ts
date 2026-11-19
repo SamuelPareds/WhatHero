@@ -41,6 +41,7 @@ import { invalidateMemberAccess } from './memberAccess';
 import { revalidatePresenceAccess } from './presenceService';
 import { removeSessionFromApiKeys } from './apiKeys';
 import { purgeApiSendsForSession } from './apiSends';
+import { detachSessionFromCatalog } from './quickResponseCatalogService';
 
 // Lo que estaba en vuelo al cortar (una media que reintenta, la última llamada
 // al LLM de un lote de seguimiento) termina en segundos. Dos minutos es
@@ -133,8 +134,9 @@ export async function requestSessionDeletion(
   accountId: string,
   sessionId: string,
   byUid: string,
+  quickResponses: 'keep' | 'delete' = 'keep',
 ): Promise<'missing' | { loggedOut: boolean; already: boolean }> {
-  const marked = await markSessionDeleting(accountId, sessionId, byUid);
+  const marked = await markSessionDeleting(accountId, sessionId, byUid, quickResponses);
   if (marked === 'missing') return 'missing';
 
   markSessionGone(accountId, sessionId);
@@ -224,6 +226,7 @@ async function runDeletionJob(accountId: string, sessionId: string, deletingAtMs
   const ref = sessionRef(accountId, sessionId);
   const prefix = storagePrefix(ACCOUNTS_COLLECTION, accountId, sessionId);
   const bucket = admin.storage().bucket();
+  let quickResponses: 'keep' | 'delete' = 'keep';
 
   for (let pass = 1; ; pass++) {
     // Nunca purgar una sesión viva: si la lápida ya no está, alguien la quitó
@@ -233,6 +236,7 @@ async function runDeletionJob(accountId: string, sessionId: string, deletingAtMs
       console.warn(`[Eliminar] ${sessionId}: ya no es lápida; se aborta la purga.`);
       return;
     }
+    quickResponses = snap.data()?.deleting_quick_responses === 'delete' ? 'delete' : 'keep';
 
     await stopSessionActivity(accountId, sessionId);
 
@@ -262,6 +266,11 @@ async function runDeletionJob(accountId: string, sessionId: string, deletingAtMs
     }
   }
 
+  // Las respuestas compartidas viven fuera de la sesión: con `keep` se quedan
+  // en las otras líneas (y si era la última, se purgan), con `delete` se
+  // borran para todas. Antes del doc: el puntero de la lápida dice de qué
+  // catálogo era si este paso hay que repetirlo.
+  await detachSessionFromCatalog(accountId, sessionId, quickResponses);
   await revokeMemberGrants(accountId, sessionId);
   // Lo del API pública vive fuera del doc de la sesión: los registros de envío
   // (números y nombres de sus contactos) y las llaves restringidas a ella.

@@ -25,6 +25,7 @@ import 'package:crm_whatsapp/core/services/user_prefs_service.dart';
 import 'package:crm_whatsapp/core/utils/hold_cache_until_server.dart';
 import 'package:crm_whatsapp/core/utils/phone_input.dart';
 import 'package:crm_whatsapp/core/utils/phone_search.dart';
+import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
 import 'package:crm_whatsapp/core/utils/session_phone.dart';
 import 'package:crm_whatsapp/core/widgets/layer_visibility.dart';
 import 'package:crm_whatsapp/features/settings.dart';
@@ -91,6 +92,21 @@ class _ChatsScreenState extends State<ChatsScreen> {
     }
     return null;
   }
+
+  // Dónde viven hoy las respuestas rápidas de esta línea: las suyas o el
+  // catálogo que comparte con otras. Sale de la lista en vivo del dispatcher,
+  // así que compartir o dejar de compartir mueve el "/" sin reabrir la sesión
+  // (didUpdateWidget → retarget).
+  QuickResponsesLocation get _quickResponsesLocation => QuickResponsesLocation.forSession(
+        accountId: widget.accountId,
+        sessionId: widget.sessionId!,
+        catalogId: _current?.quickResponsesCatalogId,
+      );
+
+  List<QuickResponsesLine> get _quickResponsesLines => [
+        for (final s in widget.sessions)
+          QuickResponsesLine(id: s.id, name: s.name, catalogId: s.quickResponsesCatalogId),
+      ];
 
   // Número que hoy usa la sesión (`phone_number`). Tras un cambio de número no
   // es `widget.sessionId`.
@@ -220,10 +236,9 @@ class _ChatsScreenState extends State<ChatsScreen> {
       _listenChats();
       // Arranca ya, no al primer "/": así llega mientras el operador lee la
       // lista y el selector abre al instante.
-      _quickResponses = QuickResponsesCatalog.forSession(
-        accountId: widget.accountId,
-        sessionId: widget.sessionId!,
-      )..start();
+      _quickResponses = QuickResponsesCatalog.at(_quickResponsesLocation)
+        ..lines.value = _quickResponsesLines
+        ..start();
       _subscribeToLabels();
       _loadTeamInbox();
     }
@@ -360,6 +375,22 @@ class _ChatsScreenState extends State<ChatsScreen> {
         debugPrint('[ChatsScreen] Atención humana requerida para: ${data['contactPhone']}');
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant ChatsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // La lista del dispatcher cambió: si esta línea empezó o dejó de compartir
+    // sus respuestas rápidas, el catálogo se muda solo. Sin la línea en la
+    // lista (un instante, mientras el dispatcher cambia de cuenta) no se toca:
+    // sin su doc no se sabe dónde viven, y mudarse a la colección propia
+    // mostraría una lista vacía.
+    final catalog = _quickResponses;
+    if (catalog != null && widget.sessionId != null && _current != null) {
+      catalog.retarget(_quickResponsesLocation);
+      final lines = _quickResponsesLines;
+      if (!listEquals(catalog.lines.value, lines)) catalog.lines.value = lines;
+    }
   }
 
   @override
@@ -1202,7 +1233,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                     context,
                     accountId: widget.accountId,
                     sessionId: widget.sessionId!,
-                    catalog: _quickResponses,
+                    catalog: _quickResponses!,
                   ),
                 ),
               ],

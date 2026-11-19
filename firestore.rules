@@ -89,6 +89,37 @@ service cloud.firestore {
       return exists(path) && get(path).data.get('deleting_at', null) == null;
     }
 
+    // ¿La línea comparte sus respuestas rápidas? Entonces viven en el catálogo
+    // y su colección propia `quick_responses` queda sólo de lectura: una app
+    // vieja (que no conoce el catálogo) escribiría donde ya nadie mira, y la
+    // copia al catálogo podría perder lo escrito mientras corre. Reusa el get()
+    // de sessionAlive: dentro de una petición se cobra una vez.
+    function sessionSharesQuickResponses(root, accountId, sessionId) {
+      let path = /databases/$(database)/documents/$(root)/$(accountId)/whatsapp_sessions/$(sessionId);
+      return get(path).data.get('quick_responses_catalog', null) != null;
+    }
+
+    // Respuestas rápidas compartidas (quick_response_catalogs/{catalogId}).
+    // Las usa quien vea ALGUNA de las líneas del catálogo: el owner, el miembro
+    // con acceso total, o uno restringido con permiso a una de ellas (hasAny
+    // cruza las líneas del catálogo con las llaves de access.sessions). Un
+    // catálogo sin líneas se está purgando: se lee, pero ya no se escribe.
+    function catalogPath(root, accountId, catalogId) {
+      return /databases/$(database)/documents/$(root)/$(accountId)/quick_response_catalogs/$(catalogId);
+    }
+
+    function catalogSessions(root, accountId, catalogId) {
+      return get(catalogPath(root, accountId, catalogId)).data.get('sessionIds', []);
+    }
+
+    function canUseCatalog(root, accountId, catalogId) {
+      return isMember(accountId) && exists(catalogPath(root, accountId, catalogId)) && (
+        isOwner(accountId) ||
+        memberAllSessions(root, accountId) ||
+        memberAccess(root, accountId).get('sessions', {}).keys().hasAny(catalogSessions(root, accountId, catalogId))
+      );
+    }
+
     // users/{uid}: cada quien lee solo el suyo. Auto-bootstrap controlado.
     match /users/{uid} {
       allow read: if request.auth != null && request.auth.uid == uid;
@@ -125,7 +156,8 @@ service cloud.firestore {
     // No usamos un catch-all `{document=**}` porque Firestore EVALÚA TODAS
     // las reglas que matchean y concede si ALGUNA permite (OR). Un catch-all
     // permisivo anularía la restricción por sesión. Por eso enumeramos cada
-    // subcolección directa de la cuenta: whatsapp_sessions, members, devices.
+    // subcolección directa de la cuenta: whatsapp_sessions,
+    // quick_response_catalogs, members, devices.
     // -------------------------------------------------------------------
 
     // accounts/{accountId} (producción)
@@ -151,7 +183,8 @@ service cloud.firestore {
         // backend retoma solo cualquier doc con `deleting_at` y lo purga.
         allow update: if canAccessSession('accounts', accountId, sessionId)
           && resource.data.get('deleting_at', null) == null
-          && request.resource.data.get('deleting_at', null) == null;
+          && request.resource.data.get('deleting_at', null) == null
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['quick_responses_catalog']);
 
         // Subárbol de la sesión (chats, messages, labels, quick_responses,
         // media_index, message_index, followup_queue, ...): sessionId fijo en
@@ -164,7 +197,23 @@ service cloud.firestore {
           allow read: if canAccessSession('accounts', accountId, sessionId);
           allow write: if canAccessSession('accounts', accountId, sessionId)
             && sessionAlive('accounts', accountId, sessionId)
-            && !backendOnlySessionCollection(collection);
+            && !backendOnlySessionCollection(collection)
+            && (collection != 'quick_responses' || !sessionSharesQuickResponses('accounts', accountId, sessionId));
+        }
+      }
+
+      // Respuestas rápidas compartidas entre líneas. El doc del catálogo (qué
+      // líneas lo usan) sólo lo escribe el backend, junto con el puntero
+      // `quick_responses_catalog` de cada sesión: si la app pudiera, un
+      // restringido se metería a un catálogo ajeno sumando su línea.
+      match /quick_response_catalogs/{catalogId} {
+        allow get: if canUseCatalog('accounts', accountId, catalogId);
+        allow list, write: if false;
+
+        match /items/{itemId} {
+          allow read: if canUseCatalog('accounts', accountId, catalogId);
+          allow write: if canUseCatalog('accounts', accountId, catalogId)
+            && catalogSessions('accounts', accountId, catalogId).size() > 0;
         }
       }
 
@@ -195,13 +244,30 @@ service cloud.firestore {
         );
         allow update: if canAccessSession('accounts_dev', accountId, sessionId)
           && resource.data.get('deleting_at', null) == null
-          && request.resource.data.get('deleting_at', null) == null;
+          && request.resource.data.get('deleting_at', null) == null
+          && !request.resource.data.diff(resource.data).affectedKeys().hasAny(['quick_responses_catalog']);
 
         match /{collection}/{document=**} {
           allow read: if canAccessSession('accounts_dev', accountId, sessionId);
           allow write: if canAccessSession('accounts_dev', accountId, sessionId)
             && sessionAlive('accounts_dev', accountId, sessionId)
-            && !backendOnlySessionCollection(collection);
+            && !backendOnlySessionCollection(collection)
+            && (collection != 'quick_responses' || !sessionSharesQuickResponses('accounts_dev', accountId, sessionId));
+        }
+      }
+
+      // Respuestas rápidas compartidas entre líneas. El doc del catálogo (qué
+      // líneas lo usan) sólo lo escribe el backend, junto con el puntero
+      // `quick_responses_catalog` de cada sesión: si la app pudiera, un
+      // restringido se metería a un catálogo ajeno sumando su línea.
+      match /quick_response_catalogs/{catalogId} {
+        allow get: if canUseCatalog('accounts_dev', accountId, catalogId);
+        allow list, write: if false;
+
+        match /items/{itemId} {
+          allow read: if canUseCatalog('accounts_dev', accountId, catalogId);
+          allow write: if canUseCatalog('accounts_dev', accountId, catalogId)
+            && catalogSessions('accounts_dev', accountId, catalogId).size() > 0;
         }
       }
 

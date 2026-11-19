@@ -12,6 +12,7 @@ import 'package:crm_whatsapp/core/services/account_context_service.dart';
 import 'package:crm_whatsapp/core/services/api_client.dart';
 import 'package:crm_whatsapp/core/services/storage_service.dart';
 import 'package:crm_whatsapp/core/utils/phone_input.dart';
+import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
 import 'package:crm_whatsapp/core/utils/session_phone.dart';
 import '../accounts/change_number/change_number_flow.dart';
 import '../accounts/connect_cloud_api_sheet.dart';
@@ -134,6 +135,8 @@ class _SessionSettingsPanelState extends State<SessionSettingsPanel> with Single
   // Número de la sesión. Sólo se muestran: los escribe el backend al cambiar
   // de número (ver CLAUDE.md, "📲 Cambiar de número").
   String? _linkedPhone;
+  // El catálogo de respuestas rápidas que comparte con otras líneas, o null.
+  String? _quickResponsesCatalogId;
   List<NumberChange> _numberHistory = const [];
   Map<String, dynamic> _previousLines = const {};
   List<String> _pausedAutomations = const [];
@@ -250,6 +253,7 @@ class _SessionSettingsPanelState extends State<SessionSettingsPanel> with Single
       _displayGaps = sessionSettingsDisplayGaps(data);
       _sessionName = sessionDisplayName(data, widget.sessionId);
       _linkedPhone = sessionPhone(data, widget.sessionId);
+      _quickResponsesCatalogId = quickResponsesCatalogOf(data);
       _isCloudApi = data['provider'] == 'cloud_api';
       _cloudApiPhoneNumberId = data['cloud_api_phone_number_id'] as String?;
       _cloudApiWabaId = data['cloud_api_waba_id'] as String?;
@@ -777,6 +781,7 @@ class _SessionSettingsPanelState extends State<SessionSettingsPanel> with Single
       sessionId: widget.sessionId,
       alias: alias.isEmpty ? displayPhone(phone) : alias,
       phone: phone,
+      quickResponsesCatalogId: _quickResponsesCatalogId,
     );
     if (loggedOut == null || !mounted) return;
 

@@ -3,6 +3,7 @@
 
 import 'package:cloud_firestore/cloud_firestore.dart';
 
+import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
 import 'package:crm_whatsapp/core/utils/session_deletion.dart';
 import 'package:crm_whatsapp/core/utils/session_phone.dart';
 
@@ -21,6 +22,10 @@ class SessionOption {
   final DateTime? lastSync;
   final String? sessionKey;
 
+  /// El catálogo de respuestas rápidas que comparte con otras líneas, o null
+  /// si usa las suyas. Ver CLAUDE.md, "🔗 Respuestas rápidas compartidas".
+  final String? quickResponsesCatalogId;
+
   const SessionOption({
     required this.id,
     required this.name,
@@ -28,6 +33,7 @@ class SessionOption {
     this.status,
     this.lastSync,
     this.sessionKey,
+    this.quickResponsesCatalogId,
   });
 
   factory SessionOption.fromData(String id, Map<String, dynamic>? data) => SessionOption(
@@ -37,6 +43,7 @@ class SessionOption {
         status: data?['status'] as String?,
         lastSync: (data?['last_sync'] as Timestamp?)?.toDate(),
         sessionKey: data?['session_key'] as String?,
+        quickResponsesCatalogId: quickResponsesCatalogOf(data),
       );
 
   /// Conectada o reconectando: el backend la tiene (o la está levantando).

@@ -490,6 +490,10 @@ export async function markSessionDeleting(
   accountId: string,
   sessionId: string,
   byUid: string,
+  // Qué hacer con las respuestas rápidas si la línea las comparte con otras
+  // (ver quickResponseCatalogService.detachSessionFromCatalog). Viaja en la
+  // lápida para que el job lo sepa aunque el proceso se reinicie.
+  quickResponses: 'keep' | 'delete' = 'keep',
 ): Promise<'marked' | 'already' | 'missing'> {
   const { db } = requireDeps();
   const ref = db
@@ -505,6 +509,7 @@ export async function markSessionDeleting(
     tx.update(ref, {
       deleting_at: admin.firestore.Timestamp.now(),
       deleting_by: byUid,
+      deleting_quick_responses: quickResponses,
       status: 'deleting' satisfies SessionStatus,
     });
     return 'marked';

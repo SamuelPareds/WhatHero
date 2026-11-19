@@ -14,7 +14,7 @@ La "Fuente de Verdad" sigue un patrón de documentos anidados para optimizar cos
 `{accountsCollection}/{userId}/whatsapp_sessions/{sessionId}`
 - **Colección raíz:** `accounts` en producción, `accounts_dev` en desarrollo (ver sección *Separación de Entornos*).
 - **`sessionId` es el número con el que la sesión se vinculó POR PRIMERA VEZ.** Casi siempre coincide con el número actual, pero tras un cambio de número el doc conserva su id y el número real vive en `phone_number` (ver *📲 Cambiar de número*). Para mostrar el número o deducir el país: `sessionPhone()` en Flutter, nunca el id.
-- **Atributos de Sesión:** `alias`, `phone_number`, `status`, `session_key`, y tras un cambio de número `number_history`, `previous_lines`, `number_change`.
+- **Atributos de Sesión:** `alias`, `phone_number`, `status`, `session_key`, y tras un cambio de número `number_history`, `previous_lines`, `number_change`. Si comparte sus respuestas rápidas, `quick_responses_catalog` (ver *🔗 Respuestas rápidas compartidas*).
 - **Sub-colección de Mensajes:** `chats/{chatId}/messages/{messageId}`.
 
 ### 2. El Orquestador de Sesiones (/backend)
@@ -331,10 +331,10 @@ Por socket, el toast "✓ Archivo enviado" salía apenas se emitía, y si el bac
 ### El catálogo vive en memoria
 Con mala red, el selector `/` del composer tardaba en aparecer. Cada apertura hacía un `.get()`, y el `.get()` por defecto **espera al servidor aunque el caché tenga los docs**. Además, al cerrarse el selector se tiraba el catálogo, así que el viaje (y N lecturas facturadas) se pagaba en cada `/`. La persistencia de Firestore ya estaba activa en móvil: el problema era no usarla.
 
-- **`QuickResponsesCatalog`** (`lib/core/services/quick_responses_catalog.dart`) es un listener sobre `quick_responses.orderBy('order')`. **Su dueño es `ChatsScreen`**, que hay una por sesión. Arranca al abrir la sesión, no al primer `/`: el catálogo llega mientras el operador lee la lista. `MessagesView` se recrea por chat y sólo filtra lo que ya está en memoria. `loaded` distingue "no hay respuestas" de "todavía no llegó".
+- **`QuickResponsesCatalog`** (`lib/core/services/quick_responses_catalog.dart`) es un listener sobre `quick_responses.orderBy('order')` (o sobre los items del catálogo, si la línea comparte: ver *🔗 Respuestas rápidas compartidas*). **Su dueño es `ChatsScreen`**, que hay una por sesión. Arranca al abrir la sesión, no al primer `/`: el catálogo llega mientras el operador lee la lista. `MessagesView` se recrea por chat y sólo filtra lo que ya está en memoria. `loaded` distingue "no hay respuestas" de "todavía no llegó".
 - **En móvil funciona sin red**, también en arranque en frío: el primer snapshot sale del caché persistente. En web hay una carga por sesión abierta, en segundo plano. Las ediciones de Ajustes, de otro operador o de otro dispositivo llegan solas.
 - **Costo:** N lecturas por sesión abierta + 1 por doc cambiado, en vez de N por cada `/`.
-- **Sin `holdCacheUntilServer`, a propósito.** La lista de chats lo necesita porque su caché es un subconjunto que dejó otro listener. Aquí la única consulta sobre `quick_responses` es la colección entera (este listener y el `.get()` de respaldo de Ajustes): el caché es la lista completa, a lo más un poco vieja. **Una consulta filtrada nueva sobre `quick_responses` rompe esa garantía**, y el selector podría abrir con sólo una parte.
+- **Sin `holdCacheUntilServer`, a propósito.** La lista de chats lo necesita porque su caché es un subconjunto que dejó otro listener. Aquí la única consulta sobre `quick_responses` (y sobre los items de un catálogo) es la colección entera (este listener y el `.get()` de respaldo del editor): el caché es la lista completa, a lo más un poco vieja. **Una consulta filtrada nueva sobre cualquiera de las dos rompe esa garantía**, y el selector podría abrir con sólo una parte.
 - **Sin persistencia en web, también a propósito:** sería un cambio global (todos los listeners, IndexedDB, varias pestañas) y llevaría la trampa del caché parcial a cada lista.
 - **Si el listener muere por un error** (permisos), se loguea `[QuickResponses]`, se conserva lo último y el siguiente `/` lo reabre. Un corte de red no es un error de listener: Firestore reconecta solo.
 - La regla del listado vive en `rules-tests/` (*el restringido lista las respuestas rápidas de su sesión*).
@@ -361,6 +361,51 @@ Como en WhatsApp: **el historial se queda quieto atrás** en vez de encogerse. V
 - **Con el selector abierto, el primer atrás lo cierra (como Esc)** y el chat sigue ahí. No es otro `PopScope`: `ChatsScreen` le pregunta a `ChatBackHandler` (`system_back.dart`) cuando el paso es cerrar el chat. La vista nueva se registra antes de que la vieja se desmonte, y la vieja sólo se borra si sigue siendo la registrada. En escritorio sin revisión detrás, el atrás del navegador sigue saliendo como siempre (ahí está Esc).
 
 **Fase 2 (no está hecho):** crear una respuesta nueva directo desde "Ninguna respuesta tiene «…»", y editar la resaltada en un gesto (hoy "Editar" abre la lista filtrada y hay que tocarla).
+
+---
+
+## 🔗 Respuestas rápidas compartidas entre líneas
+
+Una empresa con dos líneas (AgendaCool tiene dos) capturaba sus respuestas en cada una y las mantenía iguales a mano. Ahora el owner elige qué líneas comparten, y lo que se edita en una se ve en todas al instante. Se entra por la franja de arriba del editor (⚡ o "Editar" del `/`): "Compartir" y, si ya comparte, "Gestionar".
+
+### Un catálogo, no copias que se mantienen iguales
+Las líneas que comparten leen y escriben **la misma colección**: `{accounts}/{aid}/quick_response_catalogs/{cid}/items/{id}`, con la misma forma de doc que `quick_responses`. Sincronizar copias se descartó: conflictos si dos editan a la vez, réplicas que fallan a medias, adjuntos duplicados y apps viejas editando una copia que nadie replica.
+- **Una línea sin compartir sigue exactamente como antes** (`whatsapp_sessions/{sid}/quick_responses`). No hubo migración.
+- **`QuickResponsesLocation`** (`lib/core/utils/quick_responses_location.dart`, tests en `test/quick_responses_location_test.dart`) **es el único lugar que arma esas rutas**, en Firestore y en Storage. El catálogo, el editor y sus adjuntos salen de ahí. **Nunca armar a mano la ruta de `quick_responses`:** en una línea que comparte esa colección está vacía y las reglas no dejan escribirla.
+- **El editor exige el catálogo** (`openQuickResponsesEditor(catalog:)`), porque el catálogo sabe dónde viven hoy las respuestas. `ChatsScreen` lo muda (`retarget`) en `didUpdateWidget` cuando cambia el `quick_responses_catalog` de la línea en la lista en vivo del dispatcher: el `/` pasa a lo nuevo sin reabrir la sesión.
+- **Un editor abierto cuando se comparte no guarda** (`_moved`): su adjunto ya subió a la carpeta vieja y la colección vieja ya no acepta escrituras. Con la lista a la vista se pasa solo a lo nuevo; con una respuesta abierta avisa y hay que cancelar.
+- Un catálogo de una sola línea es válido, y la app lo trata como "sin compartir".
+
+### Lo hace el backend, en este orden (`quickResponseCatalogService.ts`)
+`POST /quick-responses/share {fromSessionId, sessionIds, dryRun?}` y `POST /quick-responses/unshare {sessionId}`, **sólo el owner** (tocan varias líneas a la vez). Las reglas puras y sus tests viven en `quickResponseCatalogs.ts` / `.test.ts`.
+1. **La invariante:** `sid ∈ catalog.sessionIds ⟺ session.quick_responses_catalog == cid`. Siempre se escriben juntos, en una transacción, y sólo el backend los escribe (las reglas lo niegan a la app).
+2. **Primero el cambio de catálogo, después la copia.** La transacción apunta las líneas al catálogo y anota `pending.{sid} = join`. Desde ahí las reglas niegan escribir en la colección propia, así que lo que alguien edite mientras se copia no se pierde. Después se copian sus respuestas: se crean **con el mismo id**, se salta un id que ya existe (así repetir la copia no pisa una edición) y recién al final se borran de la colección propia.
+3. **Juntar sin duplicados** (`planJoin`). Una respuesta idéntica (título y texto plegados, tipo de adjunto y **md5** de Storage, porque la misma foto en dos líneas tiene URLs distintas) no se copia. Si tiene el mismo título pero otro contenido, quedan las dos y la hoja lo avisa antes de confirmar. Lo que entra va después de lo que ya había.
+4. **Los adjuntos se copian en el servidor** (`file.copy`) a `{accounts}/{aid}/quick_response_catalogs/{cid}/`, con un token nuevo. **Esa carpeta está fuera de la de cualquier sesión a propósito:** eliminar una línea borra su carpeta entera, y la foto compartida se rompería en las demás. Los archivos viejos de la línea no se borran al copiar (un envío en curso los usa): se van cuando se elimine la línea.
+5. **`dryRun` es la única implementación del plan.** La app sólo muestra lo que devuelve, sin duplicar la regla de duplicados.
+6. **Dejar de compartir** saca a la línea (`pending = leave`) y le copia todo el catálogo a su colección propia, adjuntos incluidos. Nunca escribe en una lápida.
+7. **Un reinicio a mitad no pierde nada:** `resumeQuickResponseCatalogs()` corre al arrancar y en el barrido de 15 min. Termina los `pending`, purga catálogos sin líneas y saca de la lista a una línea que ya no apunta al catálogo. Si una copia falla, también se reintenta a los 30 s.
+- Un candado en memoria por cuenta serializa compartir, dejar de compartir, eliminar y el barrido (proceso único, como la presencia).
+- v1: una línea que ya comparte con otras no se pasa a otro grupo sin dejar de compartir antes (`in_other_catalog`).
+
+### Reglas (`rules-tests/`, *respuestas rápidas compartidas entre líneas*)
+- **Usa el catálogo quien vea alguna de sus líneas:** el owner, el de acceso total, o un restringido con permiso a una de ellas (`canUseCatalog`: `access.sessions.keys().hasAny(sessionIds)`). Ese mismo puede editarlo, aunque el cambio se vea en líneas que él no ve: el editor lo dice ("el cambio se ve también en…").
+- El doc del catálogo no lo escribe nadie desde la app, y nadie cambia `quick_responses_catalog` en la sesión: si se pudiera, un restringido se metería a un catálogo ajeno sumando su línea.
+- **Una línea que comparte no escribe en su `quick_responses`** (también el owner): es lo que protege la copia del paso 2 y lo que hace inofensiva a una app vieja.
+- Un catálogo sin líneas se está purgando: se lee, pero no se escribe.
+
+### Eliminar una línea que comparte
+El diálogo de eliminar pregunta qué hacer con las respuestas compartidas: **"Dejarlas en «Sucursal 2»" viene marcado**, y "Borrarlas también" es la elección explícita (tests en `test/delete_session_dialog_test.dart`). No deja eliminar hasta saber con quién comparte, y si no lo puede averiguar, elimina con la opción por defecto.
+- Viaja como `quickResponses: 'keep' | 'delete'` en `/sessions/delete`; cualquier otro valor (o una app vieja que no lo manda) es `keep`. Se guarda en la lápida (`deleting_quick_responses`) y lo aplica el job (`detachSessionFromCatalog`) antes de borrar el doc, así que sobrevive a un reinicio.
+- `keep` sólo saca a la línea; si era la última, el catálogo se purga. `delete` deja al catálogo sin líneas y lo purga: las otras quedan sin respuestas.
+- El doc vacío que borra un cambio de número (`dropEmptySessionDoc`) también sale de su catálogo.
+
+### Apps viejas
+Una app anterior a esta función lee la colección propia: en una línea que comparte la ve **vacía** y no puede escribir. Es un fallo visible y seguro; lo peligroso sería mostrar un precio viejo que el operador le mande al cliente. Antes de confirmar, la hoja dice cuántos dispositivos del equipo con acceso a esas líneas tienen una versión anterior (`devices.app_version` < `MIN_BUILD_SHARED_QUICK_RESPONSES`, vistos en los últimos 60 días). **Esa constante se fija con el build del release que trae esta función.**
+
+**Despliegue:** backend → reglas → app. Ninguna consulta nueva necesita índice compuesto.
+
+**Fase 2 (no está hecho):** elegir respuesta por respuesta en qué líneas aparece (la dirección de cada sucursal), compartir etiquetas (los chats guardan `labelIds` de su propia sesión) y pasar una línea de un grupo a otro sin dejar de compartir antes.
 
 ---
 
@@ -939,6 +984,7 @@ Reglas que no se pueden romper:
 
 ### En la app
 - La tarjeta muestra "Eliminando…" sin acciones. El dispatcher salta las lápidas: si la sesión que se ve se elimina, cambia a otra y lo avisa (ver *🔀 Cambiar de cuenta*).
+- Si la línea comparte sus respuestas rápidas, el diálogo pregunta si dejarlas en las otras líneas (default) o borrarlas también. Ver *🔗 Respuestas rápidas compartidas*.
 - `PATCH access` ahora **reemplaza** `access` con `update`. Con `set(merge)` los mapas se mezclaban en profundidad y quitarle una sesión a un miembro **no se la quitaba** (seguía en las reglas y en los pushes; sólo salía de su lista). Además filtra los grants a sesiones vivas: la pantalla de permisos reenvía lo que leyó.
 
 **Lo que queda fuera de nuestro alcance:** pushes ya entregados, logs de Railway, backups/PITR de Firestore, la caché offline de otros dispositivos hasta que sus listeners vean el borrado, y una subida de Storage desde una vista vieja que llegue **después** del job (las reglas de Storage no miran Firestore; cerrarlo exige reglas cruzadas con permiso IAM).

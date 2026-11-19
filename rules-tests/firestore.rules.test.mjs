@@ -16,6 +16,7 @@ import {
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -255,6 +256,98 @@ for (const root of ['accounts', 'accounts_dev']) {
         // Borrarlo dejaría reenviar un mensaje que ya salió.
         await assertFails(deleteDoc(doc(db, root, OWNER, 'api_sends', 'r1')));
       }
+    });
+  });
+
+  describe(`${root}: respuestas rápidas compartidas entre líneas`, () => {
+    // S1 (del restringido) y S3 comparten catA; S4 usa catB sola; S2 no
+    // comparte. catVacio no tiene líneas: se está purgando.
+    const S3 = '5215544444444';
+    const S4 = '5215555555555';
+    const catalog = (db, id) => doc(db, root, OWNER, 'quick_response_catalogs', id);
+    const items = (db, id) => collection(db, root, OWNER, 'quick_response_catalogs', id, 'items');
+    const item = (db, id, itemId = 'q1') => doc(db, root, OWNER, 'quick_response_catalogs', id, 'items', itemId);
+    const own = (db, sid, itemId = 'q1') => doc(db, root, OWNER, 'whatsapp_sessions', sid, 'quick_responses', itemId);
+    const listItems = (db, id) => getDocs(query(items(db, id), orderBy('order')));
+
+    beforeEach(async () => {
+      await env.withSecurityRulesDisabled(async (ctx) => {
+        const db = ctx.firestore();
+        const sessionsDoc = (sid) => doc(db, root, OWNER, 'whatsapp_sessions', sid);
+        await setDoc(sessionsDoc(S1), { quick_responses_catalog: 'catA' }, { merge: true });
+        await setDoc(sessionsDoc(S3), { status: 'connected', allowedUids: [], quick_responses_catalog: 'catA' });
+        await setDoc(sessionsDoc(S4), { status: 'connected', allowedUids: [], quick_responses_catalog: 'catB' });
+        await setDoc(catalog(db, 'catA'), { sessionIds: [S1, S3], pending: {} });
+        await setDoc(catalog(db, 'catB'), { sessionIds: [S4], pending: {} });
+        await setDoc(catalog(db, 'catVacio'), { sessionIds: [], pending: {} });
+        for (const id of ['catA', 'catB', 'catVacio']) {
+          await setDoc(item(db, id), { title: 'Precios', text: 'Desde $200', order: 0 });
+        }
+        await setDoc(own(db, S1), { title: 'Vieja', text: 'ya copiada', order: 0 });
+      });
+    });
+
+    it('quien ve alguna de las líneas usa el catálogo; quien no ve ninguna, no', async () => {
+      // La consulta del selector "/" (QuickResponsesCatalog): listado entero, por order.
+      await assertSucceeds(listItems(dbAs(RESTRICTED), 'catA'));
+      await assertFails(listItems(dbAs(RESTRICTED), 'catB'));
+      for (const uid of [OWNER, FULL, LEGACY]) {
+        await assertSucceeds(listItems(dbAs(uid), 'catA'));
+        await assertSucceeds(listItems(dbAs(uid), 'catB'));
+      }
+      await assertFails(listItems(dbAs(OUTSIDER), 'catA'));
+    });
+
+    it('el restringido edita las compartidas de su línea, no las de un catálogo ajeno', async () => {
+      const db = dbAs(RESTRICTED);
+      await assertSucceeds(setDoc(item(db, 'catA', 'q2'), { title: 'Nueva', text: 'x', order: 1 }));
+      await assertSucceeds(updateDoc(item(db, 'catA'), { text: 'Desde $250' }));
+      await assertSucceeds(deleteDoc(item(db, 'catA', 'q2')));
+      await assertFails(setDoc(item(db, 'catB', 'q2'), { title: 'Nueva', text: 'x', order: 1 }));
+      await assertFails(setDoc(item(dbAs(OUTSIDER), 'catA', 'q3'), { title: 'x' }));
+    });
+
+    it('el doc del catálogo se lee por id, pero nadie lo escribe ni lo lista', async () => {
+      await assertSucceeds(getDoc(catalog(dbAs(RESTRICTED), 'catA')));
+      await assertFails(getDoc(catalog(dbAs(RESTRICTED), 'catB')));
+      for (const uid of [OWNER, FULL]) {
+        const db = dbAs(uid);
+        // Sumar una línea a mano saltaría el chequeo de quién ve qué.
+        await assertFails(updateDoc(catalog(db, 'catB'), { sessionIds: [S4, S2] }));
+        await assertFails(setDoc(catalog(db, 'catNuevo'), { sessionIds: [S2] }));
+        await assertFails(deleteDoc(catalog(db, 'catA')));
+        await assertFails(getDocs(collection(db, root, OWNER, 'quick_response_catalogs')));
+      }
+    });
+
+    it('nadie cambia a qué catálogo apunta una sesión, aunque sí edita lo demás', async () => {
+      const db = dbAs(OWNER);
+      await assertFails(updateDoc(session(db, S2), { quick_responses_catalog: 'catB' }));
+      await assertFails(updateDoc(session(db, S1), { quick_responses_catalog: deleteField() }));
+      await assertFails(updateDoc(session(dbAs(RESTRICTED), S1), { quick_responses_catalog: 'catB' }));
+      await assertSucceeds(updateDoc(session(db, S1), { alias: 'Sucursal 1' }));
+    });
+
+    it('una línea que comparte no escribe en su colección propia (app vieja), pero se lee', async () => {
+      for (const uid of [OWNER, RESTRICTED]) {
+        const db = dbAs(uid);
+        await assertFails(setDoc(own(db, S1, 'q9'), { title: 'Desde una app vieja', order: 9 }));
+        await assertFails(updateDoc(own(db, S1), { text: 'editada' }));
+        await assertFails(deleteDoc(own(db, S1)));
+      }
+      await assertSucceeds(getDocs(query(
+        collection(dbAs(RESTRICTED), root, OWNER, 'whatsapp_sessions', S1, 'quick_responses'),
+        orderBy('order'),
+      )));
+      // Una línea sin compartir sigue como siempre.
+      await assertSucceeds(setDoc(own(dbAs(OWNER), S2, 'q9'), { title: 'Propia', order: 0 }));
+    });
+
+    it('un catálogo sin líneas se está purgando: se lee, pero nadie le escribe', async () => {
+      const db = dbAs(OWNER);
+      await assertSucceeds(listItems(db, 'catVacio'));
+      await assertFails(setDoc(item(db, 'catVacio', 'q2'), { title: 'x', order: 1 }));
+      await assertFails(updateDoc(item(db, 'catVacio'), { text: 'x' }));
     });
   });
 

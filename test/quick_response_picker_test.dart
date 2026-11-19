@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' show TextRange;
 
 import 'package:crm_whatsapp/core/services/quick_responses_catalog.dart';
+import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
 import 'package:crm_whatsapp/features/chat/quick_response_picker.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -11,6 +12,8 @@ Map<String, dynamic> qr(String id, String title, [String text = '']) =>
     {'id': id, 'title': title, 'text': text};
 
 List<String> ids(QuickResponsePicker p) => [for (final m in p.results) m.id];
+
+final testLocation = QuickResponsesLocation.forSession(accountId: 'acc', sessionId: '5215500000001', root: 'accounts');
 
 void main() {
   group('activeSlashToken', () {
@@ -64,7 +67,7 @@ void main() {
 
     setUp(() async {
       source = StreamController<Catalog>();
-      catalog = QuickResponsesCatalog(() => source.stream)..start();
+      catalog = QuickResponsesCatalog(testLocation, (_) => source.stream)..start();
       await publish([
         qr('a', 'Gracias', 'Muchas gracias por preferirnos'),
         qr('b', 'Dirección', 'Av. Reforma 123'),
@@ -182,7 +185,7 @@ void main() {
 
     test('si el "/" llegó antes que el catálogo, el panel se abre solo al llegar', () async {
       final emptySource = StreamController<Catalog>();
-      final lateCatalog = QuickResponsesCatalog(() => emptySource.stream)..start();
+      final lateCatalog = QuickResponsesCatalog(testLocation, (_) => emptySource.stream)..start();
       final p = QuickResponsePicker(lateCatalog);
       p.composerChanged('/', 1);
       expect(p.visible, isFalse);

@@ -4,9 +4,12 @@ import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 
 import 'package:crm_whatsapp/core.dart';
+import 'package:crm_whatsapp/core/services/account_context_service.dart';
 import 'package:crm_whatsapp/core/services/api_client.dart';
 import 'package:crm_whatsapp/core/utils/phone_input.dart';
+import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
 import 'package:crm_whatsapp/core/utils/session_deletion.dart';
+import 'package:crm_whatsapp/core/utils/session_phone.dart';
 
 const _danger = Color(0xFFEF4444);
 
@@ -19,46 +22,72 @@ const _danger = Color(0xFFEF4444);
 /// El backend responde en cuanto cortó todo (sockets, IA, credenciales) y
 /// purga en segundo plano: la tarjeta queda en "Eliminando…" unos minutos y
 /// desaparece sola. Ver CLAUDE.md, "🗑️ Eliminar una sesión".
+///
+/// Si la línea comparte sus respuestas rápidas con otras
+/// ([quickResponsesCatalogId]), pregunta qué hacer con ellas. Por defecto se
+/// quedan en las otras líneas: borrarlas también de allá deja a otra
+/// sucursal sin respuestas, y tiene que ser una elección explícita.
 Future<bool?> showDeleteSessionDialog(
   BuildContext context, {
   required String accountId,
   required String sessionId,
   required String alias,
   required String phone,
+  String? quickResponsesCatalogId,
 }) {
   return showDialog<bool>(
     context: context,
     barrierDismissible: false,
-    builder: (_) => _DeleteSessionDialog(
+    builder: (_) => DeleteSessionDialog(
       accountId: accountId,
       sessionId: sessionId,
       alias: alias,
       phone: phone,
+      quickResponsesCatalogId: quickResponsesCatalogId,
     ),
   );
 }
 
-class _DeleteSessionDialog extends StatefulWidget {
+@visibleForTesting
+class DeleteSessionDialog extends StatefulWidget {
   final String accountId;
   final String sessionId;
   final String alias;
   final String phone;
+  final String? quickResponsesCatalogId;
 
-  const _DeleteSessionDialog({
+  /// Las otras líneas que usan el mismo catálogo. Inyectable para los tests;
+  /// por defecto lee las sesiones visibles (el owner las ve todas).
+  final Future<List<String>> Function()? loadSharedWith;
+
+  const DeleteSessionDialog({
     required this.accountId,
     required this.sessionId,
     required this.alias,
     required this.phone,
+    this.quickResponsesCatalogId,
+    this.loadSharedWith,
+    super.key,
   });
 
   @override
-  State<_DeleteSessionDialog> createState() => _DeleteSessionDialogState();
+  State<DeleteSessionDialog> createState() => _DeleteSessionDialogState();
 }
 
-class _DeleteSessionDialogState extends State<_DeleteSessionDialog> {
+class _DeleteSessionDialogState extends State<DeleteSessionDialog> {
   final _controller = TextEditingController();
   bool _deleting = false;
   String? _error;
+
+  // Con quién comparte sus respuestas rápidas. null = todavía no se sabe.
+  List<String>? _sharedWith;
+  // Borrarlas también de las otras líneas. Por defecto no.
+  bool _deleteShared = false;
+
+  bool get _sharing => (_sharedWith ?? const []).isNotEmpty;
+
+  // Sin saber todavía si comparte, no se elimina: la elección tiene que verse.
+  bool get _ready => widget.quickResponsesCatalogId == null || _sharedWith != null;
 
   bool get _confirmed => deleteConfirmationMatches(_controller.text, widget.phone);
 
@@ -66,6 +95,31 @@ class _DeleteSessionDialogState extends State<_DeleteSessionDialog> {
   void initState() {
     super.initState();
     _controller.addListener(() => setState(() {}));
+    if (widget.quickResponsesCatalogId != null) _loadSharedWith();
+  }
+
+  Future<void> _loadSharedWith() async {
+    List<String> names;
+    try {
+      names = await (widget.loadSharedWith ?? _readSharedWith)();
+    } catch (e) {
+      // Sin la lista se elimina con el default: se quedan en las otras líneas.
+      debugPrint('[Eliminar] No se pudo saber con quién comparte respuestas rápidas: $e');
+      names = const [];
+    }
+    if (mounted) setState(() => _sharedWith = names);
+  }
+
+  Future<List<String>> _readSharedWith() async {
+    final catalogId = widget.quickResponsesCatalogId;
+    final snap = await AccountContextService().visibleSessionsQuery(widget.accountId).get();
+    return [
+      for (final doc in snap.docs)
+        if (doc.id != widget.sessionId &&
+            !isSessionDeleting(doc.data()) &&
+            quickResponsesCatalogOf(doc.data()) == catalogId)
+          sessionDisplayName(doc.data(), doc.id),
+    ];
   }
 
   @override
@@ -84,7 +138,12 @@ class _DeleteSessionDialogState extends State<_DeleteSessionDialog> {
           .post(
             Uri.parse('$backendUrl/sessions/delete'),
             headers: await authHeaders(),
-            body: jsonEncode({'accountId': widget.accountId, 'sessionId': widget.sessionId}),
+            body: jsonEncode({
+              'accountId': widget.accountId,
+              'sessionId': widget.sessionId,
+              // Sólo cuenta si comparte; el backend toma cualquier otra cosa como 'keep'.
+              'quickResponses': _sharing && _deleteShared ? 'delete' : 'keep',
+            }),
           )
           // El logout ante WhatsApp puede tardar hasta 5 s por socket.
           .timeout(const Duration(seconds: 30));
@@ -108,6 +167,41 @@ class _DeleteSessionDialogState extends State<_DeleteSessionDialog> {
     }
   }
 
+  // Las respuestas rápidas compartidas: se quedan en las otras líneas o se
+  // borran también allá. La primera está marcada.
+  List<Widget> _sharedChoice() {
+    final label = sharedWithLabel(_sharedWith!);
+    return [
+      const SizedBox(height: 12),
+      Text(
+        'Sus respuestas rápidas las comparte con $label:',
+        style: const TextStyle(color: white, fontSize: 14),
+      ),
+      const SizedBox(height: 6),
+      _Choice(
+        selected: !_deleteShared,
+        enabled: !_deleting,
+        text: 'Dejarlas en $label',
+        onTap: () => setState(() => _deleteShared = false),
+      ),
+      _Choice(
+        selected: _deleteShared,
+        enabled: !_deleting,
+        text: 'Borrarlas también de $label',
+        danger: true,
+        onTap: () => setState(() => _deleteShared = true),
+      ),
+      if (_deleteShared)
+        Padding(
+          padding: const EdgeInsets.only(left: 32, top: 2),
+          child: Text(
+            '$label se queda sin respuestas rápidas.',
+            style: const TextStyle(color: _danger, fontSize: 12, height: 1.3),
+          ),
+        ),
+    ];
+  }
+
   @override
   Widget build(BuildContext context) {
     final digits = deleteConfirmationDigits(widget.phone);
@@ -126,9 +220,12 @@ class _DeleteSessionDialogState extends State<_DeleteSessionDialog> {
             const Text('Se borra de WhatHero para siempre:', style: TextStyle(color: white, fontSize: 14)),
             const SizedBox(height: 8),
             const _Bullet('Todos los chats y mensajes, con sus fotos, videos, audios y documentos.'),
-            const _Bullet('Notas, etiquetas, respuestas rápidas y mensajes internos del equipo.'),
+            _Bullet(_sharing
+                ? 'Notas, etiquetas y mensajes internos del equipo.'
+                : 'Notas, etiquetas, respuestas rápidas y mensajes internos del equipo.'),
             const _Bullet('El asistente de IA (con sus API keys), las reglas, los recordatorios y los seguimientos.'),
             const _Bullet('Los permisos de tu equipo sobre esta sesión.'),
+            if (_sharing) ..._sharedChoice(),
             const SizedBox(height: 12),
             const Text(
               'WhatHero también se cierra en el WhatsApp del teléfono. Tus chats en el teléfono no se tocan.',
@@ -182,7 +279,7 @@ class _DeleteSessionDialogState extends State<_DeleteSessionDialog> {
             disabledForegroundColor: white.withValues(alpha: 0.5),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
           ),
-          onPressed: _confirmed && !_deleting ? _delete : null,
+          onPressed: _confirmed && _ready && !_deleting ? _delete : null,
           child: _deleting
               ? const SizedBox(
                   width: 18,
@@ -192,6 +289,46 @@ class _DeleteSessionDialogState extends State<_DeleteSessionDialog> {
               : const Text('Eliminar para siempre', style: TextStyle(fontWeight: FontWeight.w600)),
         ),
       ],
+    );
+  }
+}
+
+class _Choice extends StatelessWidget {
+  final bool selected;
+  final bool enabled;
+  final bool danger;
+  final String text;
+  final VoidCallback onTap;
+
+  const _Choice({
+    required this.selected,
+    required this.enabled,
+    required this.text,
+    required this.onTap,
+    this.danger = false,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final color = selected ? (danger ? _danger : primaryAqua) : lightText;
+    return InkWell(
+      onTap: enabled ? onTap : null,
+      borderRadius: BorderRadius.circular(8),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 6),
+        child: Row(
+          children: [
+            Icon(selected ? Icons.radio_button_checked : Icons.radio_button_unchecked, size: 20, color: color),
+            const SizedBox(width: 12),
+            Expanded(
+              child: Text(
+                text,
+                style: TextStyle(color: selected ? white : lightText, fontSize: 13, height: 1.3),
+              ),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
