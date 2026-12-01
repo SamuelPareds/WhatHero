@@ -457,6 +457,20 @@ El operador copia el número de WhatsApp Web, de un correo o de otro CRM y lo pe
 
 ---
 
+## 📞 Copiar el número de un contacto (para pegarlo en un CRM)
+
+Tocar el nombre o el número en *Info. del contacto* copia **`+525561642726`**: código de país y número, sin separadores y sin el `1` móvil mexicano, como lo copia WhatsApp. El operador lo pega en su CRM (AgendaCool) y el CRM arma el link `wa.me`.
+
+**Hasta el 01-dic-2026 se copiaban los últimos 10 dígitos.** Con un mexicano funcionaba, pero AgendaCool le pone `+52` a todo número sin `+`: un cliente de EE.UU., Colombia o Cuba terminaba en un link mexicano que no es de nadie, sin ningún aviso. Con el `+`, el CRM sabe de qué país es.
+
+- **`phoneToCopy` (`phone_input.dart`, tests en `test/phone_input_test.dart`) es el único lugar que arma ese texto.** Todo lugar nuevo que copie un teléfono pasa por ahí.
+- **Compacto, sin espacios.** Un generador de `wa.me` que no limpie espacios se rompe con `+52 55 …`. El encabezado del panel lo muestra agrupado con `displayPhone` para leerlo, y el aviso dice exactamente lo que se copió.
+- **Sólo sobra el `1` mexicano.** El `9` argentino se conserva, aunque `displayPhone` lo esconde: es parte del número internacional de un celular de Argentina y `wa.me` sin él no llega. No unificar las dos funciones.
+- **Un LID sin resolver no se copia.** Si el backend no supo el teléfono de un contacto `@lid`, usa el LID como id del chat (`saveMessageToFirestore`). Esos dígitos no son un teléfono: el panel dice "WhatsApp no compartió su número" y no copia nada. Se reconoce porque el `remoteJid` del chat es `<chatId>@lid`. Un LID ya resuelto deja el teléfono como id y ése sí se copia.
+- **Pendiente en AgendaCool:** su `PhoneInput` sólo reconoce 15 países y Cuba (+53) no está. Pegar `+53…` no detecta el país y el número no se guarda, sin que el formulario avise.
+
+---
+
 ## 📋 La lista de chats sólo se pinta con lo que confirma el servidor
 
 Al pasar de una sesión a otra desde *Mis Cuentas*, la lista aparecía medio segundo con **puros chats pendientes**, todos con su badge naranja, y después se completaba en orden. El operador creía tener una montaña de chats sin contestar.

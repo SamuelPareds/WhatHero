@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:crm_whatsapp/core.dart';
+import 'package:crm_whatsapp/core/utils/phone_input.dart';
 import 'package:crm_whatsapp/features/chat/widgets/label_chip.dart';
 import 'package:crm_whatsapp/features/chat/widgets/labels_selector_sheet.dart';
 import 'package:crm_whatsapp/features/chat/widgets/note_editor_dialog.dart';
@@ -97,6 +98,7 @@ class ContactInfoPanel extends StatelessWidget {
                       _ContactHeader(
                         phoneNumber: phoneNumber,
                         contactName: contactName,
+                        remoteJid: chatData?['remoteJid'] as String?,
                       ),
                       const SizedBox(height: 32),
                       // Nota y etiquetas van arriba: es lo que se viene a
@@ -134,27 +136,42 @@ class _ContactHeader extends StatelessWidget {
   final String phoneNumber;
   final String contactName;
 
-  const _ContactHeader({required this.phoneNumber, required this.contactName});
+  /// El JID con el que WhatsApp entrega los mensajes de este chat. Dice si el
+  /// id del chat es un teléfono o un LID sin resolver (ver [phoneToCopy]).
+  final String? remoteJid;
 
-  void _copyPhone(BuildContext context) {
-    // Copia solo los últimos 10 dígitos (número local sin lada de país ni
-    // sufijos de WhatsApp).
-    final digits = phoneNumber.replaceAll(RegExp(r'\D'), '');
-    final last10 = digits.length > 10
-        ? digits.substring(digits.length - 10)
-        : digits;
-    Clipboard.setData(ClipboardData(text: last10));
+  static const String _hiddenNumber = 'WhatsApp no compartió su número';
+
+  const _ContactHeader({
+    required this.phoneNumber,
+    required this.contactName,
+    required this.remoteJid,
+  });
+
+  // Copia `+525561642726`: código de país y número, sin el `1` mexicano ni
+  // separadores, para que el CRM donde se pegue sepa de qué país es. El aviso
+  // muestra exactamente lo copiado.
+  void _copyPhone(BuildContext context, String? copyable) {
+    if (copyable == null) {
+      _toast(context, _hiddenNumber, surfaceDark);
+      return;
+    }
+    Clipboard.setData(ClipboardData(text: copyable));
+    _toast(context, 'Número copiado: $copyable', primaryAqua);
+  }
+
+  void _toast(BuildContext context, String text, Color background) {
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: const Text(
-          'Número copiado al portapapeles',
-          style: TextStyle(
+        content: Text(
+          text,
+          style: const TextStyle(
             color: white,
             fontSize: 14,
             fontWeight: FontWeight.w500,
           ),
         ),
-        backgroundColor: primaryAqua,
+        backgroundColor: background,
         behavior: SnackBarBehavior.floating,
         duration: const Duration(seconds: 2),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -166,9 +183,14 @@ class _ContactHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final hasName = contactName.isNotEmpty;
+    final copyable = phoneToCopy(phoneNumber, remoteJid: remoteJid);
+    // Se muestra agrupado (`+52 55 6164 2726`) y se copia compacto: es el
+    // mismo número. Un LID sin resolver no se muestra como si fuera uno.
+    final phoneLabel =
+        copyable == null ? _hiddenNumber : displayPhone(phoneNumber);
     final initial = hasName
         ? contactName.characters.first.toUpperCase()
-        : (phoneNumber.isEmpty ? '?' : phoneNumber.substring(0, 1));
+        : (copyable == null ? '?' : phoneNumber.substring(0, 1));
 
     return Column(
       children: [
@@ -192,7 +214,7 @@ class _ContactHeader extends StatelessWidget {
         ),
         const SizedBox(height: 24),
         GestureDetector(
-          onTap: () => _copyPhone(context),
+          onTap: () => _copyPhone(context, copyable),
           child: Column(
             children: [
               if (hasName) ...[
@@ -210,7 +232,8 @@ class _ContactHeader extends StatelessWidget {
                 const SizedBox(height: 6),
               ],
               Text(
-                phoneNumber,
+                phoneLabel,
+                textAlign: TextAlign.center,
                 style: hasName
                     ? const TextStyle(fontSize: 15, color: lightText)
                     : const TextStyle(

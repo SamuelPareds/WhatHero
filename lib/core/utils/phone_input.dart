@@ -399,3 +399,39 @@ String displayPhone(String digits) {
   }
   return formatE164(c, national);
 }
+
+/// El número de un chat tal como se pega en otro sistema (un CRM, una agenda,
+/// un link `wa.me`): E.164 con `+` y sin separadores (`+525561642726`).
+/// `null` si el chat no tiene un número real que copiar.
+///
+/// Antes se copiaban los últimos 10 dígitos. Con un mexicano funcionaba, pero
+/// el CRM le ponía `+52` a todo lo que llegara sin código: un número de
+/// EE.UU., Colombia o Cuba terminaba en un link mexicano que no es de nadie.
+/// Con el `+` el CRM sabe de qué país es.
+///
+/// - **Sólo sobra el `1` mexicano** (`521…` → `+52…`). Desde 2019 ya no se
+///   marca y WhatsApp tampoco lo muestra. El `9` argentino NO se quita, aunque
+///   [displayPhone] sí lo esconde: es parte del número internacional de un
+///   celular de Argentina y `wa.me` sin él no llega. No unificar las dos.
+/// - **Un LID sin resolver no se copia.** Cuando el backend no logra saber el
+///   teléfono de un contacto `@lid`, usa el LID como id del chat; esos dígitos
+///   no son un teléfono. Se reconoce porque [remoteJid] es `<chatId>@lid`. Un
+///   LID ya resuelto deja el teléfono como id (aunque `remoteJid` siga siendo
+///   el `@lid`), y ése sí se copia.
+String? phoneToCopy(String chatId, {String? remoteJid}) {
+  final clean = chatId.replaceAll(RegExp(r'\D'), '');
+  if (clean.isEmpty) return null;
+
+  final jid = remoteJid?.trim() ?? '';
+  if (jid.endsWith('@lid')) {
+    final user = jid.split('@').first.split(':').first;
+    if (user == clean) return null;
+  }
+
+  final legacyMx = '${_mexico.dial}${_mexico.mobilePrefix}';
+  if (clean.startsWith(legacyMx) &&
+      clean.length == legacyMx.length + _mexico.maxLen) {
+    return '+${_mexico.dial}${clean.substring(legacyMx.length)}';
+  }
+  return '+$clean';
+}

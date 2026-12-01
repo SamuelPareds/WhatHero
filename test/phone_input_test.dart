@@ -150,4 +150,60 @@ void main() {
       expect(displayPhone('999123'), '+999123');
     });
   });
+
+  // Lo copiado se pega en un CRM que decide el país por el `+`. Sin él, el
+  // CRM le pone `+52` a todo y un número extranjero arma un link de otra
+  // persona sin ningún aviso.
+  group('phoneToCopy — lo que se pega en otro sistema', () {
+    test('el 1 móvil mexicano sobra y se quita', () {
+      expect(phoneToCopy('5215561642726'), '+525561642726');
+    });
+
+    test('un mexicano sin el 1 queda igual', () {
+      expect(phoneToCopy('525561642726'), '+525561642726');
+    });
+
+    test('EE.UU. conserva su +1: nunca se vuelve mexicano', () {
+      expect(phoneToCopy('13055551234'), '+13055551234');
+    });
+
+    test('Colombia y Cuba llevan su propio código', () {
+      expect(phoneToCopy('573001234567'), '+573001234567');
+      expect(phoneToCopy('5353123456'), '+5353123456');
+    });
+
+    test('Argentina conserva el 9: es parte del número internacional', () {
+      expect(phoneToCopy('5491112345678'), '+5491112345678');
+    });
+
+    test('un LID sin resolver no es un teléfono y no se copia', () {
+      expect(
+        phoneToCopy('115767152529428', remoteJid: '115767152529428@lid'),
+        isNull,
+      );
+      expect(
+        phoneToCopy('115767152529428', remoteJid: '115767152529428:12@lid'),
+        isNull,
+      );
+    });
+
+    test('un LID ya resuelto deja el teléfono como id y ése sí se copia', () {
+      expect(
+        phoneToCopy('5215561642726', remoteJid: '115767152529428@lid'),
+        '+525561642726',
+      );
+    });
+
+    test('un JID normal no cambia nada', () {
+      expect(
+        phoneToCopy('5215561642726',
+            remoteJid: '5215561642726@s.whatsapp.net'),
+        '+525561642726',
+      );
+    });
+
+    test('sin dígitos no hay nada que copiar', () {
+      expect(phoneToCopy(''), isNull);
+    });
+  });
 }
