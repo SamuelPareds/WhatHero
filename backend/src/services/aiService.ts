@@ -60,7 +60,7 @@ const AI_MAX_OUTPUT_TOKENS = 4000;
 
 // Los de razonamiento necesitan MUCHO más aire: el presupuesto que gastan
 // pensando sale de aquí, y un modelo con esfuerzo medio (el default de
-// GPT-5.6) puede quemar miles de tokens antes de escribir la primera letra.
+// GPT-5.6 y GPT-6) puede quemar miles de tokens antes de escribir la primera letra.
 // Con 4000 el riesgo no era una respuesta cortada sino NINGUNA respuesta:
 // `finish_reason: 'length'` con el texto vacío → `truncated: true` → el
 // auto-responder deriva a humano y el copiloto lanza error. El techo alto no
@@ -75,12 +75,14 @@ const AI_MAX_OUTPUT_TOKENS_REASONING = 16000;
 const AI_CLASSIFIER_MAX_TOKENS = 200;
 const AI_CLASSIFIER_MAX_TOKENS_REASONING = 2000;
 
-// Los modelos de razonamiento (GPT-5.x —incluida la familia 5.6 Luna—, o*)
+// Los modelos de razonamiento (GPT-5.x y GPT-6 —5.6 Luna, 6 Luna—, o*)
 // rechazan `max_tokens` —exigen `max_completion_tokens`— y solo aceptan la
 // temperatura por defecto. Sin esta distinción, elegir "GPT-5 Mini" en el panel
 // de sesión hacía fallar la llamada entera con un 400 del proveedor.
+// Cubre de gpt-5 a gpt-9: un modelo nuevo de OpenAI cuyo id no matchee aquí cae
+// en la rama sin razonamiento y falla igual. Al agregar uno al panel, revisar.
 function isReasoningModel(modelName: string): boolean {
-  return /^(gpt-5|o[1-9])/i.test(modelName);
+  return /^(gpt-[5-9]|o[1-9])/i.test(modelName);
 }
 
 // Parámetros de salida correctos para la familia del modelo. TODA llamada a
@@ -582,7 +584,7 @@ async function generateAIResponseOpenAI(
   apiKey: string,
   systemPrompt: string,
   history: { role: 'user' | 'model'; parts: { text: string }[] }[],
-  modelName: string = 'gpt-4.1-mini',
+  modelName: string = 'gpt-6-luna',
   baseURL?: string,
   operatorNote?: string
 ): Promise<AiGenerationResult> {
@@ -855,7 +857,7 @@ async function classifyMessageIntentOpenAI(
   apiKey: string,
   discriminatorPrompt: string,
   history: { role: 'user' | 'model'; parts: { text: string }[] }[],
-  modelName: string = 'gpt-4.1-mini',
+  modelName: string = 'gpt-6-luna',
   baseURL?: string,
   timezone: string = DEFAULT_TIMEZONE
 ): Promise<'TalkToAiAssistant' | 'TalkToHuman'> {

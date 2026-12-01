@@ -1686,9 +1686,8 @@ class _SessionSettingsPanelState extends State<SessionSettingsPanel> with Single
   Widget _modelDropdownTile() {
     final List<Map<String, String>> models = _selectedProvider == 'openai'
       ? [
-          {'id': 'gpt-4.1-mini', 'name': 'GPT-4.1 Mini', 'desc': 'Recomendado'},
-          {'id': 'gpt-5.6-luna', 'name': 'GPT-5.6 Luna', 'desc': 'Más barato y razona'},
-          {'id': 'gpt-5-mini', 'name': 'GPT-5 Mini', 'desc': 'A prueba'},
+          {'id': 'gpt-6-luna', 'name': 'GPT-6 Luna', 'desc': 'Recomendado'},
+          {'id': 'gpt-5.6-luna', 'name': 'GPT-5.6 Luna', 'desc': 'Anterior'},
         ]
       : _selectedProvider == 'deepseek'
       ? [

@@ -19,7 +19,7 @@ const defaultReminderTemplate =
 String defaultModelFor(String? provider) {
   switch (provider) {
     case 'openai':
-      return 'gpt-4.1-mini';
+      return 'gpt-6-luna';
     case 'deepseek':
       return 'deepseek-v4-flash';
     default:
