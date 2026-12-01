@@ -95,7 +95,7 @@ class ContactInfoPanel extends StatelessWidget {
                   return ListView(
                     padding: const EdgeInsets.fromLTRB(24, 8, 24, 32),
                     children: [
-                      _ContactHeader(
+                      ContactInfoHeader(
                         phoneNumber: phoneNumber,
                         contactName: contactName,
                         remoteJid: chatData?['remoteJid'] as String?,
@@ -130,9 +130,10 @@ class ContactInfoPanel extends StatelessWidget {
   }
 }
 
-// Avatar + nombre de agenda (si lo hay) + número. Tocar el nombre o el número
-// copia el número.
-class _ContactHeader extends StatelessWidget {
+/// Avatar + nombre de agenda (si lo hay) + número. Cada uno copia lo suyo:
+/// tocar el nombre copia el nombre y tocar el número copia el número.
+/// Público sólo para sus tests (`test/contact_info_header_test.dart`).
+class ContactInfoHeader extends StatelessWidget {
   final String phoneNumber;
   final String contactName;
 
@@ -142,11 +143,17 @@ class _ContactHeader extends StatelessWidget {
 
   static const String _hiddenNumber = 'WhatsApp no compartió su número';
 
-  const _ContactHeader({
+  const ContactInfoHeader({
     required this.phoneNumber,
     required this.contactName,
     required this.remoteJid,
+    super.key,
   });
+
+  void _copyName(BuildContext context) {
+    Clipboard.setData(ClipboardData(text: contactName));
+    _toast(context, 'Nombre copiado: $contactName', primaryAqua);
+  }
 
   // Copia `+525561642726`: código de país y número, sin el `1` mexicano ni
   // separadores, para que el CRM donde se pegue sepa de qué país es. El aviso
@@ -213,45 +220,44 @@ class _ContactHeader extends StatelessWidget {
           ),
         ),
         const SizedBox(height: 24),
+        if (hasName) ...[
+          GestureDetector(
+            onTap: () => _copyName(context),
+            child: Text(
+              contactName,
+              textAlign: TextAlign.center,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
+                fontSize: 20,
+                fontWeight: FontWeight.bold,
+                color: white,
+              ),
+            ),
+          ),
+          const SizedBox(height: 6),
+        ],
         GestureDetector(
           onTap: () => _copyPhone(context, copyable),
-          child: Column(
-            children: [
-              if (hasName) ...[
-                Text(
-                  contactName,
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
+          child: Text(
+            phoneLabel,
+            textAlign: TextAlign.center,
+            style: hasName
+                ? const TextStyle(fontSize: 15, color: lightText)
+                : const TextStyle(
                     fontSize: 20,
                     fontWeight: FontWeight.bold,
                     color: white,
                   ),
-                ),
-                const SizedBox(height: 6),
-              ],
-              Text(
-                phoneLabel,
-                textAlign: TextAlign.center,
-                style: hasName
-                    ? const TextStyle(fontSize: 15, color: lightText)
-                    : const TextStyle(
-                        fontSize: 20,
-                        fontWeight: FontWeight.bold,
-                        color: white,
-                      ),
-              ),
-              if (!hasName) ...[
-                const SizedBox(height: 8),
-                const Text(
-                  'Contacto de WhatsApp',
-                  style: TextStyle(fontSize: 13, color: lightText),
-                ),
-              ],
-            ],
           ),
         ),
+        if (!hasName) ...[
+          const SizedBox(height: 8),
+          const Text(
+            'Contacto de WhatsApp',
+            style: TextStyle(fontSize: 13, color: lightText),
+          ),
+        ],
       ],
     );
   }

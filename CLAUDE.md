@@ -459,7 +459,7 @@ El operador copia el número de WhatsApp Web, de un correo o de otro CRM y lo pe
 
 ## 📞 Copiar el número de un contacto (para pegarlo en un CRM)
 
-Tocar el nombre o el número en *Info. del contacto* copia **`+525561642726`**: código de país y número, sin separadores y sin el `1` móvil mexicano, como lo copia WhatsApp. El operador lo pega en su CRM (AgendaCool) y el CRM arma el link `wa.me`.
+Tocar el número en *Info. del contacto* copia **`+525561642726`**: código de país y número, sin separadores y sin el `1` móvil mexicano, como lo copia WhatsApp. El operador lo pega en su CRM (AgendaCool) y el CRM arma el link `wa.me`. Tocar el nombre copia el nombre: cada línea tiene su propio `GestureDetector` (antes uno solo envolvía las dos y el nombre copiaba el teléfono). Tests en `test/contact_info_header_test.dart`.
 
 **Hasta el 01-dic-2026 se copiaban los últimos 10 dígitos.** Con un mexicano funcionaba, pero AgendaCool le pone `+52` a todo número sin `+`: un cliente de EE.UU., Colombia o Cuba terminaba en un link mexicano que no es de nadie, sin ningún aviso. Con el `+`, el CRM sabe de qué país es.
 
