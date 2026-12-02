@@ -2090,9 +2090,15 @@ class _MessagesViewState extends State<MessagesView> {
                 }
               }
               
-              // Si nos devuelven menos de lo que pedimos, es que ya no hay más mensajes en el servidor
-              if (messages.length < _messageLimit) {
-                _hasMore = false;
+              // ¿Hay más historial arriba? Solo lo dice una respuesta del
+              // stream vigente. Al subir el límite, StreamBuilder repinta
+              // primero con los docs del límite anterior (estado waiting): 30
+              // docs contra un límite de 60 se leían como "ya no hay más", y
+              // todo chat se quedaba en 60 mensajes. Va en los dos sentidos:
+              // si el caché entrega una página corta, la del servidor con lo
+              // que faltaba lo regresa a true.
+              if (snapshot.connectionState == ConnectionState.active) {
+                _hasMore = messages.length >= _messageLimit;
               }
 
               // Capa optimista: burbujas locales en vuelo (relojito/fallidas)

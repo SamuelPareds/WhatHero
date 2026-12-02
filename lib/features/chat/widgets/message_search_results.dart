@@ -6,6 +6,9 @@ import 'package:http/http.dart' as http;
 import 'package:crm_whatsapp/core.dart';
 import 'package:crm_whatsapp/core/services/api_client.dart';
 
+import '../message_search_pager.dart';
+import '../sticky_day_header.dart';
+
 /// Normaliza texto para búsqueda: minúsculas + sin acentos (gemelo del helper
 /// `normalizeForSearch` del backend). "Está" → "esta", "niño" → "nino". Así el
 /// query del usuario y los tokens indexados se comparan con el mismo criterio.
@@ -32,8 +35,10 @@ List<String> _queryTokens(String query) {
 }
 
 /// Sección "Mensajes" del buscador: consulta `message_index` por palabra
-/// (`array-contains`) y refina frases en cliente. Se renderiza embebida dentro
-/// del scroll del buscador en ChatsScreen.
+/// (`array-contains`) y refina frases en cliente. Lee por tandas, de lo más
+/// nuevo a lo más viejo, y "Buscar más atrás" sigue desde la última (ver
+/// message_search_pager.dart). Se renderiza embebida dentro del scroll del
+/// buscador en ChatsScreen.
 ///
 /// Debounce interno: solo dispara la query a Firestore cuando el texto deja de
 /// cambiar (~350ms) y es distinto al último buscado. Un rebuild del padre con
@@ -63,11 +68,20 @@ class MessageSearchResults extends StatefulWidget {
 }
 
 class _MessageSearchResultsState extends State<MessageSearchResults> {
-  static const _resultLimit = 50;
-
   Timer? _debounce;
   String _lastSearched = '';
   bool _loading = false;
+  // "Buscar más atrás" en curso. Los resultados ya pintados se quedan.
+  bool _loadingMore = false;
+  // Último doc del índice leído: la siguiente tanda sigue desde ahí.
+  QueryDocumentSnapshot<Map<String, dynamic>>? _cursor;
+  // Ya se leyó todo el índice de la palabra: no hay más atrás.
+  bool _exhausted = true;
+  // Hasta qué fecha llegó la búsqueda (el mensaje más viejo revisado).
+  DateTime? _searchedUntil;
+  // Cada búsqueda nueva lo incrementa: lo que llegue de una anterior (incluido
+  // un "Buscar más atrás" en vuelo) se descarta.
+  int _searchSeq = 0;
   bool _backfilling = false;
   // Una vez que el histórico se indexó (flag en el doc de sesión), los mensajes
   // nuevos se indexan solos → ocultamos el botón de backfill. null = aún no
@@ -120,69 +134,101 @@ class _MessageSearchResultsState extends State<MessageSearchResults> {
   Future<void> _run(String query) async {
     final tokens = _queryTokens(query);
     if (tokens.isEmpty) {
-      if (mounted) setState(() {
+      _searchSeq++;
+      if (!mounted) return;
+      setState(() {
         _hits = const [];
         _loading = false;
+        _loadingMore = false;
+        _cursor = null;
+        _exhausted = true;
+        _searchedUntil = null;
         _lastSearched = query;
       });
       return;
     }
     if (query == _lastSearched && _hits.isNotEmpty) return;
 
+    final seq = ++_searchSeq;
     setState(() {
       _loading = true;
+      _loadingMore = false;
       _error = null;
+      _hits = const [];
+      _cursor = null;
+      _exhausted = false;
+      _searchedUntil = null;
     });
+    await _fetch(seq, query);
+  }
 
+  // "Buscar más atrás": la siguiente tanda de la búsqueda que está en
+  // pantalla (`_lastSearched`, no lo que se esté tecleando).
+  void _loadMore() {
+    if (_loading || _loadingMore || _exhausted) return;
+    setState(() => _loadingMore = true);
+    _fetch(_searchSeq, _lastSearched, more: true);
+  }
+
+  // Una tanda: la primera de una búsqueda o la de "Buscar más atrás".
+  Future<void> _fetch(int seq, String query, {bool more = false}) async {
+    final tokens = _queryTokens(query);
     // Ancla = token más largo (más selectivo → menos lecturas). El resto del
     // query se aplica como filtro de frase en cliente sobre `text`.
-    final anchor =
-        tokens.reduce((a, b) => b.length > a.length ? b : a);
+    final anchor = tokens.reduce((a, b) => b.length > a.length ? b : a);
     final phrase = normalizeForSearch(query.trim());
+    final index = FirebaseFirestore.instance
+        .collection(accountsCollection)
+        .doc(widget.accountId)
+        .collection('whatsapp_sessions')
+        .doc(widget.sessionId)
+        .collection('message_index')
+        .where('searchTokens', arrayContains: anchor)
+        .orderBy('timestamp', descending: true);
 
     try {
-      final snap = await FirebaseFirestore.instance
-          .collection(accountsCollection)
-          .doc(widget.accountId)
-          .collection('whatsapp_sessions')
-          .doc(widget.sessionId)
-          .collection('message_index')
-          .where('searchTokens', arrayContains: anchor)
-          .orderBy('timestamp', descending: true)
-          .limit(_resultLimit)
-          .get();
-
-      final hits = <_MessageHit>[];
-      for (final doc in snap.docs) {
-        final d = doc.data();
-        final text = (d['text'] as String?) ?? '';
+      final batch = await collectSearchHits<
+          QueryDocumentSnapshot<Map<String, dynamic>>>(
+        after: _cursor,
+        fetchPage: (after, limit) async {
+          var q = index.limit(limit);
+          if (after != null) q = q.startAfterDocument(after);
+          return (await q.get()).docs;
+        },
         // Refinamiento de frase: el texto normalizado debe contener el query
         // completo. Para una sola palabra esto siempre pasa (el ancla ya
         // garantizó el match); para frases exige adyacencia, como WhatsApp.
-        if (!normalizeForSearch(text).contains(phrase)) continue;
-        hits.add(_MessageHit(
-          chatId: (d['chatId'] as String?) ?? doc.id,
-          // El doc del índice usa el messageId como id (y lo duplica en el
-          // campo); con él el chat puede saltar a la burbuja exacta.
-          messageId: (d['messageId'] as String?) ?? doc.id,
-          text: text,
-          contactName: d['contactName'] as String?,
-          fromMe: d['fromMe'] as bool? ?? false,
-          timestamp: (d['timestamp'] as Timestamp?)?.toDate(),
-        ));
-      }
-
-      if (mounted) setState(() {
-        _hits = hits;
+        matches: (doc) =>
+            normalizeForSearch((doc.data()['text'] as String?) ?? '')
+                .contains(phrase),
+        timeOf: (doc) => (doc.data()['timestamp'] as Timestamp?)?.toDate(),
+        stillWanted: () => mounted && seq == _searchSeq,
+      );
+      if (!mounted || seq != _searchSeq) return;
+      setState(() {
+        _hits = [..._hits, ...batch.hits.map(_MessageHit.fromDoc)];
+        _cursor = batch.cursor ?? _cursor;
+        _exhausted = batch.exhausted;
+        _searchedUntil = batch.searchedUntil ?? _searchedUntil;
         _loading = false;
+        _loadingMore = false;
         _lastSearched = query;
       });
     } catch (e) {
+      if (!mounted || seq != _searchSeq) return;
+      final msg = e.toString();
+      if (more) {
+        // Lo ya encontrado se queda; el botón sigue para reintentar.
+        setState(() => _loadingMore = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          content: Text('No se pudo buscar más atrás: $msg'),
+        ));
+        return;
+      }
       // No ocultamos el fallo: el caso más común en el primer uso es que falta
       // desplegar el índice compuesto de Firestore (FAILED_PRECONDITION con una
       // URL para crearlo). Mostrarlo evita el falso "sin coincidencias".
-      final msg = e.toString();
-      if (mounted) setState(() {
+      setState(() {
         _hits = const [];
         _loading = false;
         _lastSearched = query;
@@ -279,9 +325,14 @@ class _MessageSearchResultsState extends State<MessageSearchResults> {
       );
     }
     if (_hits.isEmpty) {
+      // Una frase rara puede no salir en lo revisado y estar más atrás.
+      final until = _searchedUntil;
       return Column(
         children: [
-          _hint('Sin coincidencias en mensajes'),
+          _hint(_exhausted || until == null
+              ? 'Sin coincidencias en mensajes'
+              : 'Sin coincidencias desde ${_untilLabel(until)}'),
+          _moreButton(),
           _backfillButton(),
         ],
       );
@@ -294,8 +345,49 @@ class _MessageSearchResultsState extends State<MessageSearchResults> {
               query: widget.query,
               onOpenChat: widget.onOpenChat,
             )),
+        _moreButton(),
         _backfillButton(),
       ],
+    );
+  }
+
+  // Pie de los resultados: hasta qué fecha llegó la búsqueda y "Buscar más
+  // atrás", o que ya no hay más. Sin esto, lo que no cabía en la primera
+  // tanda parecía no existir.
+  Widget _moreButton() {
+    if (_exhausted) {
+      return _hits.isEmpty
+          ? const SizedBox.shrink()
+          : _hint('No hay más coincidencias');
+    }
+    final until = _searchedUntil;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+      child: Column(
+        children: [
+          if (until != null && _hits.isNotEmpty)
+            Text(
+              'Resultados hasta ${_untilLabel(until)}',
+              textAlign: TextAlign.center,
+              style: const TextStyle(color: lightText, fontSize: 12),
+            ),
+          TextButton.icon(
+            onPressed: _loadingMore ? null : _loadMore,
+            icon: _loadingMore
+                ? const SizedBox(
+                    width: 14, height: 14,
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2, color: primaryAqua),
+                  )
+                : const Icon(Icons.manage_search, size: 18),
+            label: Text(
+              _loadingMore ? 'Buscando…' : 'Buscar más atrás',
+              style: const TextStyle(fontSize: 13),
+            ),
+            style: TextButton.styleFrom(foregroundColor: primaryAqua),
+          ),
+        ],
+      ),
     );
   }
 
@@ -357,6 +449,12 @@ class _MessageSearchResultsState extends State<MessageSearchResults> {
   }
 }
 
+// 'hoy', 'ayer' o 'el sáb 28 de nov', para "Resultados hasta …".
+String _untilLabel(DateTime d) {
+  final day = formatDayLabel(d);
+  return day == 'Hoy' || day == 'Ayer' ? day.toLowerCase() : 'el $day';
+}
+
 class _MessageHit {
   final String chatId;
   final String messageId;
@@ -373,6 +471,20 @@ class _MessageHit {
     required this.fromMe,
     required this.timestamp,
   });
+
+  factory _MessageHit.fromDoc(QueryDocumentSnapshot<Map<String, dynamic>> doc) {
+    final d = doc.data();
+    return _MessageHit(
+      chatId: (d['chatId'] as String?) ?? doc.id,
+      // El doc del índice usa el messageId como id (y lo duplica en el
+      // campo); con él el chat puede saltar a la burbuja exacta.
+      messageId: (d['messageId'] as String?) ?? doc.id,
+      text: (d['text'] as String?) ?? '',
+      contactName: d['contactName'] as String?,
+      fromMe: d['fromMe'] as bool? ?? false,
+      timestamp: (d['timestamp'] as Timestamp?)?.toDate(),
+    );
+  }
 }
 
 // Todos los hits de un mismo chat, en el orden desc en que llegaron de `_hits`.

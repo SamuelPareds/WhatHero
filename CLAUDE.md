@@ -613,6 +613,26 @@ Cada cita tocada apila el mensaje desde el que se tocó (`_returnStack`). Mientr
 
 ---
 
+## 📜 Subir por el historial del chat
+
+La conversación se lee con `.limit(_messageLimit)`: empieza en 30 y sube de 30 en 30 al llegar arriba (`messages_view.dart`). Hasta dic-2026 **todo chat se quedaba en 60 mensajes**. Un chat de 1 041 mensajes desde mayo solo dejaba subir hasta hace cuatro días, sin ningún aviso.
+
+- **Solo el stream vigente dice si hay más arriba:** `_hasMore` se decide solo con `ConnectionState.active`. Al subir el límite, `StreamBuilder` repinta primero con los docs del límite anterior (estado `waiting`): 30 docs contra un límite de 60 se leían como "ya no hay más", y nada lo regresaba a `true`.
+- **Va en los dos sentidos** (`_hasMore = messages.length >= _messageLimit`). Si el caché entrega una página corta, la del servidor con lo que faltaba lo corrige. No le pongas `holdCacheUntilServer`: metería 2 s de espera en cada página.
+- **No lo vuelvas a poner en `false` desde otro lado.** Un `false` que nada regresa es justo el bug.
+
+---
+
+## 🔎 Buscador de mensajes (`message_index`)
+
+La sección "Mensajes" del buscador consulta `whatsapp_sessions/{sid}/message_index`. El backend lo escribe al guardar cada mensaje con texto (`writeMessageIndexEntry`), y el histórico de antes de la función entra con `/backfill-message-index`. Firestore resuelve una sola palabra: el token más largo, con `array-contains` y `timestamp desc`. La frase completa se filtra en la app.
+
+- **Lee por tandas** (`message_search_pager.dart`, tests en `test/message_search_pager_test.dart`). Páginas de 50 hasta juntar 20 coincidencias, acabarse el índice o leer 4 páginas: un toque cuesta como máximo 200 lecturas. "Buscar más atrás" sigue desde el último doc leído (`startAfterDocument`). El pie dice hasta qué fecha llegó, o "No hay más coincidencias".
+- **Por qué:** antes eran 50 y ya. "hola" tenía 7 354 coincidencias en una sesión y solo salían las de ese día. Una frase se filtraba después del límite y podía decir "sin coincidencias" aunque existiera más atrás.
+- **`_searchSeq` descarta lo que llegue de una búsqueda anterior,** incluido un "Buscar más atrás" en vuelo, y `stillWanted` deja de leer páginas que nadie va a ver.
+
+---
+
 ## 📅 La fecha flotante (de qué día es lo que estás leyendo)
 
 En un día con muchos mensajes, para saber de qué fecha era uno había que subir hasta su separador. Ahora, al deslizar, arriba flota la fecha del mensaje que pasa por debajo, como en WhatsApp. Se va 1,8 s después del último movimiento: si se quedara fija, taparía siempre la parte de arriba de la burbuja superior. También aparece en los saltos (cita, buscador) y dice de qué día es el mensaje al que llegaste.
