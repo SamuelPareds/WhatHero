@@ -49,12 +49,18 @@ El backend:
 # Desarrollo con watch
 npm run dev
 
-# Build TypeScript (para testing)
-npm run build
+# Chequeo de tipos (no genera nada: tsx corre el TypeScript directo)
+npm run typecheck
 
-# Producción (después de build)
+# Tests (corren el chequeo de tipos primero)
+npm test
+
+# Igual que en producción, sin watch
 npm start
 ```
+
+`tsx` no revisa tipos: sin `npm run typecheck` (o `npm test`), un error de tipos
+no se ve hasta el build de Railway, que lo frena.
 
 ---
 

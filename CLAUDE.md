@@ -1229,6 +1229,17 @@ Campañas y Revisar eran rutas apiladas sobre la lista, y el chat es un widget d
 
 ---
 
+## 🧪 Tipos del backend: tsx no los revisa
+
+Del 27-abr al 01-dic-2026 el backend no tuvo chequeo de tipos. `tsx` (con lo que corren Railway y `npm test`) quita los tipos sin revisarlos, y el único chequeo era `npm run build` (`tsc`), que fallaba de entrada: se agregó `ignoreDeprecations: "6.0"` al tsconfig para callar a VS Code (trae TypeScript 6, que marca obsoleto `moduleResolution: "node"`), y el TypeScript del proyecto (5.9) rechaza ese valor. Un error de tipos llegaba a producción sin que nada lo frenara. No había ninguno: al arreglarlo, `tsc` dio 0 errores.
+
+- **`npm run typecheck`** revisa `index.ts`, `src/` y `scripts/` sin generar nada (`noEmit`). **`npm test` lo corre primero**, y **el build de Docker también: un error de tipos frena el deploy** y Railway sigue sirviendo la versión anterior. No hay CI: ese paso es lo único que ve cada deploy.
+- **Una opción obsoleta se cambia, nunca se calla con `ignoreDeprecations`.** TypeScript 7 (ya es `latest` en npm) borra `moduleResolution: "node"`, y ahí el silenciador ya no sirve. El tsconfig usa `module: "preserve"` + `moduleResolution: "bundler"`, que describe cómo resuelve tsx y vale en 5.9, 6 y 7.
+- **Qué opciones del tsconfig cambian lo que corre en Railway:** tsx sólo le pasa a esbuild `target`, `strict`, `paths`, `jsx`, `verbatimModuleSyntax`, `experimentalDecorators`, `useDefineForClassFields` y parecidas. `module`, `moduleResolution`, `types` y las de emisión sólo las usa `tsc`. Al cambiar el tsconfig se verificó que esbuild da la misma salida, byte a byte, para todo `index.ts` + `src/`.
+- **El TypeScript del proyecto es el mismo que trae VS Code** (6.0.3 al 01-dic-2026). Si el editor marca algo que `npm run typecheck` no, son versiones distintas: se sube la del proyecto, no se calla al editor. **Pasar a TS 7 es otro paso:** es un binario nativo por plataforma, y hay que probar que `npm ci` lo instale en la imagen Alpine de Railway con un lockfile generado en Mac.
+
+---
+
 ## 🤖 Reglas de Oro para el Desarrollo
 - **Objetivo real:** Optimiza para que el código sea *fácil de entender y mantener* por una persona nueva en el proyecto. Menos líneas y menos dependencias son medios para eso, no el objetivo: si una abstracción, estructura o cache hace el proyecto más entendible o más rápido donde importa, la inversión es válida aunque agregue código.
 - **Desafío técnico (con umbral):** Si mi propuesta tiene una alternativa significativamente más simple, robusta o rápida, dímelo ANTES de codear ("Existe una forma más sencilla...") y espera mi decisión. Si la diferencia es menor (estilo, micro-detalles, ±pocas líneas), decide tú por la opción simple y menciónalo brevemente al final — no me interrumpas por eso.

@@ -29,6 +29,11 @@ RUN npm ci
 COPY src ./src
 COPY index.ts ./
 
+# Chequeo de tipos: tsx corre el TypeScript sin revisarlo y no hay CI, así que
+# éste es el único paso que ve cada deploy. Si falla, Railway no despliega y
+# sigue sirviendo la versión anterior. Ver "Tipos del backend" en CLAUDE.md.
+RUN npm run typecheck
+
 # Expose port 3000
 EXPOSE 3000
 

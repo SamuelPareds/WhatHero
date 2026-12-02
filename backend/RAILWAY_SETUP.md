@@ -42,11 +42,12 @@ Esto asegura que las credenciales de WhatsApp (archivos de sesión) persistan en
 
 ### 3. Dockerfile
 
-El proyecto incluye un `Dockerfile` multi-stage optimizado que:
-- Compila TypeScript en la etapa de build
-- Instala solo dependencias de producción en la imagen final
+El `Dockerfile` es de una sola etapa (`node:20-alpine`) y:
+- Instala `ffmpeg` (Baileys saca con él la miniatura de los videos, y `ffprobe` los mide)
+- Corre `npm ci` **con devDependencies**: `tsx`, que ejecuta la app, es una
+- **Revisa los tipos (`npm run typecheck`)**: si hay un error, el build falla y Railway sigue sirviendo la versión anterior
 - Crea la carpeta `auth_info` con permisos correctos
-- Expone el puerto `3000`
+- Expone el puerto `3000` y arranca con `npm start` (`tsx index.ts`): no hay paso de compilación ni `dist/`
 
 ### 4. Build & Deploy
 
@@ -106,10 +107,9 @@ npm run dev
 FIREBASE_CONFIG='{"type":"service_account",...}' npm run dev
 ```
 
-## Build Local
+## Chequeo de tipos local
 
 ```bash
 cd backend
-npm run build
-# Genera dist/index.js
+npm run typecheck   # el mismo chequeo que frena el build de Railway; no genera archivos
 ```
