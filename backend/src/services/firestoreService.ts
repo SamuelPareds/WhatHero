@@ -1,7 +1,7 @@
 import admin from 'firebase-admin';
 import { toNumber } from '@whiskeysockets/baileys';
 import { SessionData, SenderInfo } from '../types';
-import { extractPhoneNumber, isConversationalJid } from '../utils/phone';
+import { extractPhoneNumber, isConversationalJid, resolveLIDViaSock, storeLIDMapping } from '../utils/phone';
 import { unwrapMessageContent, buildSearchTokens } from '../utils/message';
 import { decryptSecretMessageEdit, SECRET_ENC_TYPE_MESSAGE_EDIT } from '../utils/messageEdit';
 import { ACCOUNTS_COLLECTION } from '../config/env';
@@ -9,6 +9,7 @@ import { extractMediaInfo, processMediaAsync } from './mediaService';
 import { WHATSAPP_SENDER } from './senderResolver';
 import { defaultSessionAlias } from './sessionTarget';
 import { clearSessionGone } from './sessionSupervisor';
+import { rememberOutgoingChat } from './baileysReceipts';
 
 // Lazy evaluation: getDb() is called only after Firebase is initialized
 function getDb() {
@@ -427,6 +428,7 @@ export async function recalcChatLastMessage(
       lastMessageTimestamp: admin.firestore.FieldValue.delete(),
       lastMessageId: admin.firestore.FieldValue.delete(),
       lastMessageFromMe: admin.firestore.FieldValue.delete(),
+      lastMessageDelivery: admin.firestore.FieldValue.delete(),
     });
     console.log(`[recalcChatLastMessage] chat ${phoneNumber} sin mensajes restantes, campos limpiados`);
     return;
@@ -434,13 +436,85 @@ export async function recalcChatLastMessage(
 
   const newest = remaining.docs[0];
   const newestData = newest.data();
+  // La palomita de la lista pasa a ser la del nuevo último mensaje. Ya lo
+  // tenemos leído: no cuesta nada. Ver deliveryStatusService.ts.
+  const newestTs = newestData.timestamp as admin.firestore.Timestamp | undefined;
+  const lastMessageDelivery = newestData.fromMe && typeof newestData.deliveryStatus === 'string' && newestTs
+    ? { id: newest.id, status: newestData.deliveryStatus, ts: newestTs.toMillis() }
+    : admin.firestore.FieldValue.delete();
   await chatRef.update({
     lastMessage: (newestData.text as string | undefined)?.substring(0, 100) ?? '',
     lastMessageTimestamp: newestData.timestamp ?? admin.firestore.FieldValue.delete(),
     lastMessageId: newest.id,
     lastMessageFromMe: !!newestData.fromMe,
+    lastMessageDelivery,
   });
   console.log(`[recalcChatLastMessage] chat ${phoneNumber} → último ahora ${newest.id}`);
+}
+
+/**
+ * Id del doc del chat para un JID 1:1: el número, o el LID si todavía no se
+ * conoce su teléfono. Un `@lid` se resuelve con el socket y, si no, buscando un
+ * chat que ya guardó ese `remoteJid`. Lo usan el guardado de mensajes y los
+ * acuses de Baileys (`baileysReceipts.ts`): si resolvieran distinto, un acuse
+ * buscaría su mensaje en otro chat.
+ */
+export async function resolveChatIdForJid(
+  accountId: string,
+  sessionId: string,
+  remoteJid: string,
+  sock?: any,
+): Promise<string> {
+  let phoneNumber = extractPhoneNumber(remoteJid);
+  if (!phoneNumber) return phoneNumber;
+
+  // If we got a LID format and no mapping exists yet, try to resolve it
+  if (remoteJid.includes('@lid')) {
+    let resolved = false;
+
+    // 1. Try to resolve via socket (Baileys store)
+    if (sock) {
+      const sockResolved = await resolveLIDViaSock(phoneNumber, sock);
+      if (sockResolved) {
+        phoneNumber = sockResolved;
+        resolved = true;
+        console.log(`[Firestore] Resolved LID via Sock: ${extractPhoneNumber(remoteJid)} → ${phoneNumber}`);
+      }
+    }
+
+    // 2. If not resolved via socket, search in Firestore for an existing chat with this remoteJid
+    if (!resolved) {
+      try {
+        const chatsSnapshot = await getDb()
+          .collection(ACCOUNTS_COLLECTION)
+          .doc(accountId)
+          .collection('whatsapp_sessions')
+          .doc(sessionId)
+          .collection('chats')
+          .where('remoteJid', '==', remoteJid)
+          .limit(1)
+          .get();
+
+        if (!chatsSnapshot.empty) {
+          const existingChat = chatsSnapshot.docs[0];
+          phoneNumber = existingChat.id; // Use the existing phone number document ID
+          resolved = true;
+          console.log(`[Firestore] Resolved LID via DB lookup: ${remoteJid} → ${phoneNumber}`);
+
+          // Also store in memory for future use during this session
+          storeLIDMapping(extractPhoneNumber(remoteJid), phoneNumber);
+        }
+      } catch (dbError) {
+        console.error('[Firestore] Error looking up LID in DB:', dbError);
+      }
+    }
+
+    if (!resolved) {
+      console.warn(`[Firestore] Could not resolve LID ${remoteJid}, will use LID as chat ID (might create duplicate)`);
+    }
+  }
+
+  return phoneNumber;
 }
 
 export async function saveMessageToFirestore(
@@ -482,56 +556,8 @@ export async function saveMessageToFirestore(
       return;
     }
 
-    let phoneNumber = extractPhoneNumber(remoteJid);
+    const phoneNumber = await resolveChatIdForJid(accountId, sessionId, remoteJid, sock);
     if (!phoneNumber) return;
-
-    // If we got a LID format and no mapping exists yet, try to resolve it
-    if (remoteJid.includes('@lid')) {
-      let resolved = false;
-
-      // 1. Try to resolve via socket (Baileys store)
-      if (sock) {
-        const { resolveLIDViaSock } = await import('../utils/phone');
-        const sockResolved = await resolveLIDViaSock(phoneNumber, sock);
-        if (sockResolved) {
-          phoneNumber = sockResolved;
-          resolved = true;
-          console.log(`[Firestore] Resolved LID via Sock: ${extractPhoneNumber(remoteJid)} → ${phoneNumber}`);
-        }
-      }
-
-      // 2. If not resolved via socket, search in Firestore for an existing chat with this remoteJid
-      if (!resolved) {
-        try {
-          const chatsSnapshot = await getDb()
-            .collection(ACCOUNTS_COLLECTION)
-            .doc(accountId)
-            .collection('whatsapp_sessions')
-            .doc(sessionId)
-            .collection('chats')
-            .where('remoteJid', '==', remoteJid)
-            .limit(1)
-            .get();
-
-          if (!chatsSnapshot.empty) {
-            const existingChat = chatsSnapshot.docs[0];
-            phoneNumber = existingChat.id; // Use the existing phone number document ID
-            resolved = true;
-            console.log(`[Firestore] Resolved LID via DB lookup: ${remoteJid} → ${phoneNumber}`);
-            
-            // Also store in memory for future use during this session
-            const { storeLIDMapping } = await import('../utils/phone');
-            storeLIDMapping(extractPhoneNumber(remoteJid), phoneNumber);
-          }
-        } catch (dbError) {
-          console.error('[Firestore] Error looking up LID in DB:', dbError);
-        }
-      }
-      
-      if (!resolved) {
-        console.warn(`[Firestore] Could not resolve LID ${remoteJid}, will use LID as chat ID (might create duplicate)`);
-      }
-    }
 
     // ============================================
     // Reacciones nativas de WhatsApp (emoji sobre un mensaje).
@@ -910,6 +936,12 @@ export async function saveMessageToFirestore(
       ...previousNumberFields,
       ...extraMessageFields,
     }, { merge: true });
+
+    // Los acuses de entrega de este mensaje encuentran su chat aunque lleguen
+    // como `@lid` sin mapeo (ver baileysReceipts.ts). Sólo memoria.
+    if (message.key.fromMe) {
+      rememberOutgoingChat(accountId, sessionId, messageId, phoneNumber);
+    }
 
     // Indexar al media_index si aplica (imágenes/videos/docs; no audios ni stickers ni gifs).
     // Fire-and-forget — falla silenciosa para no afectar el flujo principal.

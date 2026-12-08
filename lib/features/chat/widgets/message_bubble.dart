@@ -8,6 +8,7 @@ import 'package:just_audio/just_audio.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:crm_whatsapp/core.dart';
 import 'package:crm_whatsapp/core/services/api_client.dart';
+import 'package:crm_whatsapp/features/chat/widgets/delivery_tick.dart';
 import 'package:crm_whatsapp/features/chat/widgets/fullscreen_video.dart';
 import 'package:crm_whatsapp/features/chat/widgets/media_actions.dart';
 
@@ -134,7 +135,9 @@ class MessageBubble extends StatefulWidget {
   // Plantilla oficial de Meta enviada desde el CRM o vía API.
   final bool isTemplate;
   final String? templateName;
-  // Estado de entrega reportado por el webhook de Meta ('sent' | 'delivered' | 'read' | 'failed').
+  // Estado de entrega ('sent' | 'delivered' | 'read' | 'failed'). Lo escribe el
+  // backend con los acuses de Meta (Cloud API) y de Baileys (QR; ahí nunca
+  // 'failed'). Lo pinta `DeliveryTick`.
   final String? deliveryStatus;
   final String? deliveryError;
 
@@ -467,12 +470,12 @@ class _MessageBubbleState extends State<MessageBubble> {
                         fontWeight: FontWeight.w400),
                   ),
                   if (widget.viaPreviousLine) ..._viaPreviousLineTag(),
-                  // Mismo ✓ que el resto de los salientes. Los stickers nunca
-                  // pasan por burbuja optimista, así que no hay estado en vuelo.
+                  // La misma palomita que el resto de los salientes. Los
+                  // stickers nunca pasan por burbuja optimista, así que no hay
+                  // estado en vuelo.
                   if (widget.fromMe) ...[
                     const SizedBox(width: 4),
-                    Icon(Icons.done,
-                        size: 14, color: lightText.withValues(alpha: 0.7)),
+                    DeliveryTick(status: widget.deliveryStatus),
                   ],
                 ],
               ),
@@ -1797,16 +1800,15 @@ class _MessageBubbleState extends State<MessageBubble> {
                   ],
                   // Estado de envío al estilo WhatsApp, solo en salientes:
                   //   🕓 relojito  → en vuelo (burbuja optimista 'pending')
-                  //   ⓘ rojo      → falló; dice qué hacer, porque un ícono
+                  //   ⓘ rojo      → no salió; dice qué hacer, porque un ícono
                   //                 solo no avisa que la burbuja tiene acciones
-                  //   ✓ gris      → salió ('sent' o mensaje real de Firestore:
-                  //                 si está en la DB es que WhatsApp lo aceptó)
-                  //
-                  // Es ✓ simple a propósito, NO ✓✓. No rastreamos acks de
-                  // entrega ni de lectura (no hay listener de `messages.update`
-                  // en el backend), así que lo único que sabemos es que salió —
-                  // que es justo lo que significa una palomita sola en WhatsApp.
-                  // Un ✓✓ aquí prometería "entregado al cliente" y sería mentira.
+                  //   ⓘ rojo      → salió pero no se entregó (Cloud API), con
+                  //                 el motivo
+                  //   ✓ / ✓✓      → `DeliveryTick`: salió, entregado o leído,
+                  //                 según los acuses que escribe el backend
+                  //                 (Meta en Cloud API, Baileys en QR). Sin
+                  //                 acuse todavía es la ✓ sola: WhatsApp lo
+                  //                 aceptó y no sabemos más.
                   if (widget.fromMe) ...[
                     const SizedBox(width: 4),
                     if (widget.sendStatus == 'pending')
@@ -1829,8 +1831,7 @@ class _MessageBubbleState extends State<MessageBubble> {
                         ),
                       ),
                     ] else if (widget.deliveryStatus == 'failed') ...[
-                      const Icon(Icons.error_outline,
-                          size: 14, color: Color(0xFFF87171)),
+                      const DeliveryTick(status: 'failed'),
                       const SizedBox(width: 4),
                       Flexible(
                         child: Text(
@@ -1846,14 +1847,8 @@ class _MessageBubbleState extends State<MessageBubble> {
                           ),
                         ),
                       ),
-                    ] else if (widget.deliveryStatus == 'read')
-                      const Icon(Icons.done_all, size: 14, color: primaryAqua)
-                    else if (widget.deliveryStatus == 'delivered')
-                      Icon(Icons.done_all,
-                          size: 14, color: lightText.withValues(alpha: 0.7))
-                    else
-                      Icon(Icons.done,
-                          size: 14, color: lightText.withValues(alpha: 0.7)),
+                    ] else
+                      DeliveryTick(status: widget.deliveryStatus),
                   ],
                 ],
               ),

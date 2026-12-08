@@ -18,9 +18,11 @@ import cron from 'node-cron';
 import { SessionData, SessionRole, SenderInfo } from './src/types';
 import { extractPhoneNumber, storeLIDMapping, resolveLIDViaSock, isConversationalJid, waNumberCandidates } from './src/utils/phone';
 import { unwrapMessageContent } from './src/utils/message';
-import { initializeSession, saveMessageToFirestore, getAIConfig, cacheContactName, applyContactUpdate, reconcileContactNames, consolidateLIDChat, incrementUnrespondedCount, resetUnrespondedCount, writeMediaIndexEntry, isIndexableMedia, writeMessageIndexEntry } from './src/services/firestoreService';
+import { initializeSession, saveMessageToFirestore, resolveChatIdForJid, getAIConfig, cacheContactName, applyContactUpdate, reconcileContactNames, consolidateLIDChat, incrementUnrespondedCount, resetUnrespondedCount, writeMediaIndexEntry, isIndexableMedia, writeMessageIndexEntry } from './src/services/firestoreService';
 import { isWithinActiveHours, generateAIResponse, normalizeHistory, processMessageBuffer, emitAiState, getSessionTimezone, AiError, cancelAiCycle, isAiSentMessage, hasAiState, aiStateSnapshot, isAiCycleLive, startAiStateHeartbeat } from './src/services/aiService';
 import { AiBuffers } from './src/services/aiBuffer';
+import { BaileysReceipts, parseBaileysReceipt, lookupOutgoingChat, logBadAck } from './src/services/baileysReceipts';
+import { applyDeliveryStatuses } from './src/services/deliveryStatusService';
 import { sendDedupe, sendDedupeKey, validTempId } from './src/services/sendDedupe';
 import { trackUnreadMessage, markChatAsReadIfEnabled, forgetChatUnread } from './src/services/readReceiptService';
 import {
@@ -223,6 +225,38 @@ const aiBuffers = new AiBuffers({
     return !!sessionPhone && isComposingIn(accountId, sessionPhone, contactPhone);
   },
 });
+
+// Acuses de entrega y lectura de las sesiones QR (✓✓). Se juntan en una
+// ventana de 1 s y se escriben por chat. Ver src/services/baileysReceipts.ts.
+const baileysReceipts = new BaileysReceipts({
+  apply: (target, updates) => applyDeliveryStatuses(db, { ...target, updates }),
+  // Con el socket vivo, no el que recibió el acuse: tras una reconexión ése
+  // está muerto (mismo criterio que el disparo de la IA).
+  resolveChatId: ({ sessionKey, accountId, sessionId, remoteJid }) =>
+    resolveChatIdForJid(accountId, sessionId, remoteJid, sessions.get(sessionKey)?.sock),
+  lookupOutgoingChat,
+  isSessionGone,
+  now: () => Date.now(),
+});
+
+// Encola un acuse de Baileys (o, si es un ack con error, sólo lo registra).
+function trackBaileysReceipt(
+  sessionKey: string,
+  accountId: string,
+  key: Parameters<typeof parseBaileysReceipt>[0],
+  update: Parameters<typeof parseBaileysReceipt>[1],
+): void {
+  const sessionId = sessions.get(sessionKey)?.sessionId;
+  if (!sessionId) return;
+  const receipt = parseBaileysReceipt(key, update);
+  if (!receipt) return;
+  if (receipt.kind === 'error') {
+    logBadAck(sessionId, receipt);
+    return;
+  }
+  const { remoteJid, messageId, status } = receipt;
+  baileysReceipts.enqueue({ sessionKey, accountId, sessionId, remoteJid, messageId, status });
+}
 
 // Cooldown anti-loop para keyword rules con trigger 'outgoing' o 'both'.
 // Key = `${sessionKey}::${contactPhone}::${keywordLower}`, valor = timestamp ms del último disparo.
@@ -822,6 +856,19 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
     }
   });
 
+  // Acuses de entrega y lectura (✓✓) de lo que mandamos. En chats 1:1 Baileys
+  // los emite aquí con `update.status` numérico; `message-receipt.update` es
+  // sólo para grupos y estados, que no guardamos. Síncrono: sólo encola.
+  sock.ev.on('messages.update', (updates) => {
+    for (const { key, update } of updates ?? []) {
+      try {
+        trackBaileysReceipt(sessionKey, accountId, key, update);
+      } catch (err) {
+        console.error(`[Receipts] Error encolando el acuse de ${key?.id}:`, err);
+      }
+    }
+  });
+
   // `session.sock` ya quedó asignado arriba, junto al deadline de arranque.
   return sock;
 }
@@ -990,6 +1037,13 @@ async function handleSessionUpsertedMessage(
     }
 
     await saveMessageToFirestore(message, sessionKey, accountId, sessions, sock.user?.id, sock);
+
+    // Si el mensaje y su acuse llegaron en el mismo lote (backlog al
+    // reconectar), Baileys funde el estado en el upsert y NO emite
+    // `messages.update`: sin esto, ese ✓✓ se perdía.
+    if (message.key.fromMe && sessions.get(sessionKey)?.provider !== 'cloud_api') {
+      trackBaileysReceipt(sessionKey, accountId, rawMessage.key, { status: rawMessage.status });
+    }
 
     // Línea anterior (sigue conectada tras un cambio de número): sólo recibe.
     // Nada de IA, reglas ni recibos de lectura: todo eso respondería desde el

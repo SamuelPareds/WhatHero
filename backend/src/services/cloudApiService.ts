@@ -8,6 +8,7 @@ import { initializeSession, updateMediaIndexEntry } from './firestoreService';
 import { isSessionGone, writeSessionStatus } from './sessionSupervisor';
 import { TemplateDraft, buildCreateTemplatePayload, sanitizeTemplateSendComponents } from './metaTemplates';
 import { META_MARKETING_OPT_OUT } from './publicApiErrors';
+import { applyDeliveryStatuses } from './deliveryStatusService';
 
 const GRAPH_API_VERSION = 'v21.0';
 const GRAPH_BASE_URL = `https://graph.facebook.com/${GRAPH_API_VERSION}`;
@@ -1675,18 +1676,8 @@ function warnWebhookThrottled(key: string, message: string): void {
   console.warn(message);
 }
 
-// Orden de los acuses de Meta. `failed` es terminal: sólo llega en lugar de los
-// otros, nunca después de un `delivered`.
-const DELIVERY_RANK: Record<string, number> = { sent: 1, delivered: 2, read: 3, failed: 4 };
-
-/**
- * ¿`next` avanza el estado de entrega? Meta avisa que los webhooks pueden llegar
- * desordenados, y un `delivered` tardío que pisara un `read` volvería gris la
- * ✓✓ azul. Un estado desconocido no se aplica.
- */
-export function isDeliveryStatusAdvance(current: unknown, next: string): boolean {
-  return (DELIVERY_RANK[next] ?? 0) > (DELIVERY_RANK[String(current)] ?? 0);
-}
+// La regla de los acuses vive en deliveryStatus.ts (la comparten QR y Cloud API).
+export { isDeliveryStatusAdvance } from './deliveryStatus';
 
 function chatRef(accountId: string, sessionId: string, chatPhone: string) {
   return requireDeps()
@@ -2061,28 +2052,16 @@ export async function handleMetaWebhookPayload(body: any, auth?: MetaWebhookAuth
             }).catch((err) => console.error(`[CloudAPI Webhook] Error anotando el acuse ${wamid} de un envío del API:`, err));
           }
 
-          const msgRef = db
-            .collection(ACCOUNTS_COLLECTION)
-            .doc(accountId)
-            .collection('whatsapp_sessions')
-            .doc(sessionId)
-            .collection('chats')
-            .doc(canonicalPhone)
-            .collection('messages')
-            .doc(wamid);
-
-          const statusPatch: Record<string, any> = {
-            deliveryStatus: statusValue,
-          };
-          if (deliveryError) statusPatch.deliveryError = deliveryError;
-          // Sin doc no se crea nada: ese mensaje no salió de WhatHero (lo mandó el
-          // panel de Meta u otra herramienta) y no hay burbuja que marcar.
-          await db.runTransaction(async (tx) => {
-            const snap = await tx.get(msgRef);
-            if (!snap.exists) return;
-            if (!isDeliveryStatusAdvance(snap.get('deliveryStatus'), statusValue)) return;
-            tx.update(msgRef, statusPatch);
-          });
+          // Burbuja y palomita de la lista, sólo si avanza. Sin doc no se crea
+          // nada: ese mensaje no salió de WhatHero (lo mandó el panel de Meta u
+          // otra herramienta) y no hay burbuja que marcar. Su propio catch: un
+          // fallo aquí no puede saltarse la marca de marketing de abajo.
+          await applyDeliveryStatuses(db, {
+            accountId,
+            sessionId,
+            chatId: canonicalPhone,
+            updates: [{ messageId: wamid, status: statusValue, error: deliveryError }],
+          }).catch((err) => console.error(`[CloudAPI Webhook] No se pudo escribir el acuse ${statusValue} de ${wamid}:`, err));
 
           // Meta dice que dejó el marketing: el API no le vuelve a mandar
           // marketing. Vale para cualquier plantilla, también las de la app.

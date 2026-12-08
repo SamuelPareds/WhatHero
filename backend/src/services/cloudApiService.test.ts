@@ -65,8 +65,12 @@ function makeFakeDb(existingChatIds: string[] = []) {
     }),
     getAll: async (...refs: Array<{ id: string; exists: boolean }>) =>
       refs.map((r) => ({ id: r.id, exists: r.exists })),
-    runTransaction: async (fn: (tx: any) => Promise<void>) =>
-      fn({ get: (ref: any) => ref.get(), update: (ref: any, patch: Record<string, any>) => ref.update(patch) }),
+    runTransaction: async (fn: (tx: any) => Promise<unknown>) =>
+      fn({
+        get: (ref: any) => ref.get(),
+        getAll: (...refs: any[]) => Promise.all(refs.map((ref) => ref.get())),
+        update: (ref: any, patch: Record<string, any>) => ref.update(patch),
+      }),
   };
 
   return db;
@@ -842,7 +846,11 @@ function makeChatDb(chats: Record<string, Record<string, any>> = {}) {
     }),
     getAll: async (...refs: any[]) => Promise.all(refs.map((r) => r.get())),
     runTransaction: async (fn: (tx: any) => Promise<any>) =>
-      fn({ get: (r: any) => r.get(), update: (r: any, patch: Record<string, any>) => r.update(patch) }),
+      fn({
+        get: (r: any) => r.get(),
+        getAll: (...refs: any[]) => Promise.all(refs.map((r) => r.get())),
+        update: (r: any, patch: Record<string, any>) => r.update(patch),
+      }),
   };
   return db;
 }
@@ -938,6 +946,34 @@ describe('quien dejó el marketing', () => {
     assert.equal(isNewerMarketingPreference(undefined, 1), true);
     assert.equal(isNewerMarketingPreference(admin.firestore.Timestamp.fromMillis(10), 20), true);
     assert.equal(isNewerMarketingPreference(admin.firestore.Timestamp.fromMillis(20), 10), false);
+  });
+});
+
+describe('la palomita de la lista (lastMessageDelivery)', () => {
+  const ts = admin.firestore.Timestamp.fromMillis(1_800_000_000_000);
+  const status = (id: string, s: string) => cloudWebhook({ statuses: [{ id, status: s, recipient_id: '5215511111111' }] });
+
+  it('el acuse del último mensaje llega al chat, con su id', async () => {
+    const { db } = setupChatDb({ '5215511111111': { lastMessageId: 'wamid.ult', lastMessageTimestamp: ts, lastMessageFromMe: true } });
+    db.docs.set('chats/5215511111111/messages/wamid.ult', { timestamp: ts });
+    await handleMetaWebhookPayload(status('wamid.ult', 'delivered'));
+    await handleMetaWebhookPayload(status('wamid.ult', 'read'));
+    await handleMetaWebhookPayload(status('wamid.ult', 'delivered'));
+
+    assert.equal(db.docs.get('chats/5215511111111/messages/wamid.ult').deliveryStatus, 'read');
+    assert.deepEqual(db.docs.get('chats/5215511111111').lastMessageDelivery, {
+      id: 'wamid.ult', status: 'read', ts: ts.toMillis(),
+    });
+  });
+
+  it('el de un mensaje anterior marca la burbuja pero no la lista', async () => {
+    const older = admin.firestore.Timestamp.fromMillis(ts.toMillis() - 60_000);
+    const { db } = setupChatDb({ '5215511111111': { lastMessageId: 'wamid.ult', lastMessageTimestamp: ts, lastMessageFromMe: true } });
+    db.docs.set('chats/5215511111111/messages/wamid.viejo', { timestamp: older });
+    await handleMetaWebhookPayload(status('wamid.viejo', 'read'));
+
+    assert.equal(db.docs.get('chats/5215511111111/messages/wamid.viejo').deliveryStatus, 'read');
+    assert.equal(db.docs.get('chats/5215511111111').lastMessageDelivery, undefined);
   });
 });
 

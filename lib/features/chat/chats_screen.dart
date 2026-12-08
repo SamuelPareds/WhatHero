@@ -36,6 +36,7 @@ import 'package:crm_whatsapp/features/followups/followup_campaigns_screen.dart';
 import 'chat_filter.dart';
 import 'messages_view.dart';
 import 'number_change_divider.dart';
+import 'widgets/delivery_tick.dart';
 import 'media_vault_screen.dart';
 import 'sticky_day_header.dart' show calendarDaysAgo;
 import 'system_back.dart';
@@ -1532,6 +1533,8 @@ class _ChatsScreenState extends State<ChatsScreen> {
     // null en chats que no reciben un mensaje desde antes de este campo: el
     // tile simplemente no pinta ✓ y se auto-repara con el siguiente mensaje.
     final lastMessageFromMe = chatData?['lastMessageFromMe'] as bool?;
+    // ✓✓ del último mensaje, si es nuestro y su acuse ya llegó.
+    final lastMessageDeliveryStatus = chatListDeliveryStatus(chatData);
     final unrespondedCount = (chatData?['unresponded_count'] as num?)?.toInt() ?? 0;
     final markedPending = chatData?['marked_pending'] as bool? ?? false;
     // Un chat está "pendiente" por la señal automática o por la marca
@@ -1558,6 +1561,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
       contactName: contactName,
       lastMessage: lastMessage,
       lastMessageFromMe: lastMessageFromMe,
+      lastMessageDeliveryStatus: lastMessageDeliveryStatus,
       timestamp: timestamp,
       isSelected: selectedChatPhone == phoneNumber,
       unrespondedCount: unrespondedCount,
@@ -2918,6 +2922,9 @@ class _ChatTile extends StatelessWidget {
   // nosotros); false → sin marca (habló el cliente, igual que WhatsApp).
   // null → chat sin mensajes nuevos desde que existe el campo: sin marca.
   final bool? lastMessageFromMe;
+  // Entregado / leído del último mensaje (`chatListDeliveryStatus`). null →
+  // la ✓ sola: salió y todavía no sabemos más.
+  final String? lastMessageDeliveryStatus;
   final DateTime? timestamp;
   final bool isSelected;
   final int unrespondedCount;
@@ -2949,6 +2956,7 @@ class _ChatTile extends StatelessWidget {
     required this.contactName,
     required this.lastMessage,
     required this.lastMessageFromMe,
+    required this.lastMessageDeliveryStatus,
     required this.timestamp,
     required this.isSelected,
     required this.unrespondedCount,
@@ -3253,11 +3261,7 @@ class _ChatTile extends StatelessWidget {
                       return Row(
                         children: [
                           if (lastMessageFromMe == true) ...[
-                            Icon(
-                              Icons.done,
-                              size: 14,
-                              color: lightText.withValues(alpha: 0.7),
-                            ),
+                            DeliveryTick(status: lastMessageDeliveryStatus),
                             const SizedBox(width: 4),
                           ],
                           Expanded(

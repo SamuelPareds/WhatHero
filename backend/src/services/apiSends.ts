@@ -31,13 +31,13 @@ import {
   CloudApiError,
   MetaTemplateSummary,
   getCloudSession,
-  isDeliveryStatusAdvance,
   isMarketingOptedOut,
   listMetaTemplates,
   persistOutgoingTemplate,
   postTemplateToMeta,
   resolveCanonicalChatPhone,
 } from './cloudApiService';
+import { isDeliveryStatusAdvance } from './deliveryStatus';
 import { buildTemplateSend, templateSendBlock } from './metaTemplates';
 import { PublicApiError, mapMetaSendError } from './publicApiErrors';
 import { isSessionGone } from './sessionSupervisor';
