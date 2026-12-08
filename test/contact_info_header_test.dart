@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:crm_whatsapp/core/utils/contact_photo.dart';
+import 'package:crm_whatsapp/features/chat/widgets/fullscreen_image.dart';
 import 'package:crm_whatsapp/features/settings/contact_info_panel.dart';
 
 // Cada línea del encabezado copia lo suyo. Hubo un tiempo en que un solo
@@ -30,6 +32,7 @@ void main() {
     String phoneNumber = '5215561642726',
     String contactName = 'Ana López',
     String? remoteJid,
+    ContactPhoto? photo,
   }) {
     return tester.pumpWidget(MaterialApp(
       home: Scaffold(
@@ -37,6 +40,7 @@ void main() {
           phoneNumber: phoneNumber,
           contactName: contactName,
           remoteJid: remoteJid,
+          photo: photo,
         ),
       ),
     ));
@@ -74,6 +78,31 @@ void main() {
     expect(find.text('115767152529428'), findsNothing);
     await tester.tap(find.text('WhatsApp no compartió su número'));
     await tester.pump();
+    expect(copied, isEmpty);
+  });
+
+  // La foto de perfil se abre grande, sin botones de guardar ni copiar: su
+  // enlace lleva un token que sirve para siempre a quien lo reciba.
+  testWidgets('con foto, tocar el avatar la abre grande', (tester) async {
+    await pumpHeader(
+      tester,
+      photo: const ContactPhoto(
+        thumbUrl: 'https://firebasestorage.googleapis.com/v0/b/b/o/thumb',
+        fullUrl: 'https://firebasestorage.googleapis.com/v0/b/b/o/full',
+      ),
+    );
+    await tester.tap(find.byKey(const ValueKey('contact-info-avatar')));
+    await tester.pumpAndSettle();
+    final viewer = tester.widget<FullscreenImage>(find.byType(FullscreenImage));
+    expect(viewer.url, 'https://firebasestorage.googleapis.com/v0/b/b/o/full');
+    expect(viewer.actions, isEmpty);
+  });
+
+  testWidgets('sin foto, tocar el avatar no abre nada', (tester) async {
+    await pumpHeader(tester);
+    await tester.tap(find.byKey(const ValueKey('contact-info-avatar')));
+    await tester.pumpAndSettle();
+    expect(find.byType(FullscreenImage), findsNothing);
     expect(copied, isEmpty);
   });
 }

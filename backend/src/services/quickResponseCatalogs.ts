@@ -11,6 +11,10 @@
 // Ver CLAUDE.md, "🔗 Respuestas rápidas compartidas".
 // ============================================
 
+import { DOWNLOAD_URL_PREFIX } from '../utils/storageUrl';
+
+export { downloadUrl } from '../utils/storageUrl';
+
 /** Una línea puede compartir con hasta 19 más: es un tope de cordura, no de producto. */
 export const MAX_CATALOG_SESSIONS = 20;
 
@@ -260,7 +264,6 @@ export function sessionQuickResponsesPrefix(root: string, accountId: string, ses
   return `${root}/${accountId}/whatsapp_sessions/${sessionId}/quick_responses/`;
 }
 
-const DOWNLOAD_URL_PREFIX = 'https://firebasestorage.googleapis.com/v0/b/';
 
 /**
  * La ruta en NUESTRO bucket de una URL de descarga, sólo si es de esta cuenta.
@@ -280,10 +283,6 @@ export function storagePathFromUrl(url: string, bucketName: string, root: string
   }
   if (path.includes('..')) return null;
   return path.startsWith(`${root}/${accountId}/`) ? path : null;
-}
-
-export function downloadUrl(bucketName: string, path: string, token: string): string {
-  return `${DOWNLOAD_URL_PREFIX}${bucketName}/o/${encodeURIComponent(path)}?alt=media&token=${token}`;
 }
 
 /**

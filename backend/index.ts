@@ -108,6 +108,8 @@ import { generateTempPassword } from './src/utils/password';
 import { probeVideo } from './src/utils/videoProbe';
 import { resolveHumanSender, BOT_SENDER, invalidateHumanNameCache } from './src/services/senderResolver';
 import { initPresence, registerPresenceHandlers, revalidatePresenceAccess, isComposingIn } from './src/services/presenceService';
+import { forgetContactPhoto, initContactPhotos, noteChatViewed, notePhotoEvent, scheduleContactPhotoBackfill } from './src/services/contactPhotoService';
+import { isPhotoEventJid } from './src/services/contactPhotos';
 import { canAccessSession, invalidateMemberAccess } from './src/services/memberAccess';
 import { parseInternalMessageInput, parseInternalDeleteInput, listTeammates, createInternalMessage, deleteInternalMessage } from './src/services/internalMessages';
 import {
@@ -361,7 +363,8 @@ async function buildRuleMessageContent(rule: any): Promise<any | null> {
 // Make io available to aiService via global variable for lazy evaluation
 (global as any).__WhatHeroIO = io;
 // Presencia del equipo (quién está en qué chat): salas por sesión, en memoria.
-initPresence(io);
+// Abrir un chat también le pide a las fotos de perfil revisar la de ese contacto.
+initPresence(io, { onChatOpened: noteChatViewed });
 
 // `meta.json` es lo único de una sesión que sobrevive a un reinicio del
 // contenedor. Guarda a qué cuenta pertenece y —desde el incidente del
@@ -659,6 +662,8 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
   sock.ev.on('contacts.upsert', (contacts) => {
     for (const contact of contacts) {
       cacheContactName(contact, sessionKey, sessions);
+      // El buffer de eventos de Baileys funde un aviso de foto en el upsert.
+      notePhotoChange(contact);
     }
     const session = sessions.get(sessionKey);
     if (!session) return;
@@ -674,8 +679,24 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
   sock.ev.on('contacts.update', (updates) => {
     for (const update of updates) {
       applyContactUpdate(update, sessionKey, accountId, sessions);
+      notePhotoChange(update);
     }
   });
+
+  // WhatsApp avisa que un contacto cambió (`imgUrl: 'changed'`) o quitó
+  // (`'removed'`) su foto. El id puede venir como LID: se resuelve igual que al
+  // guardar un mensaje, para dar con el mismo chat. Sólo el socket principal.
+  function notePhotoChange(contact: any): void {
+    const kind = contact?.imgUrl;
+    if (kind !== 'changed' && kind !== 'removed') return;
+    if (!isPhotoEventJid(contact?.id)) return;
+    const current = sessions.get(sessionKey);
+    if (!current?.sessionId || current.role !== 'primary' || current.provider === 'cloud_api') return;
+    const sessionId = current.sessionId;
+    void resolveChatIdForJid(accountId, sessionId, contact.id, current.sock)
+      .then((chatId) => (chatId ? notePhotoEvent(accountId, sessionId, chatId, kind) : undefined))
+      .catch((error) => console.warn('[FotoPerfil] No se pudo aplicar el aviso de foto:', error));
+  }
 
   // Listen for LID-to-Phone mappings (Baileys v7.0+)
   // Payload is now typed as { lid, pn } instead of Record<string, string>
@@ -763,6 +784,10 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
         // Un número, una sesión: re-vincular crea un sessionKey nuevo y el
         // anterior se quedaba peleando por la misma cuenta de WhatsApp.
         await retireDuplicateSessions(sessionKey, current);
+
+        // Fotos de perfil: retoma lo pendiente y, una vez por proceso, revisa
+        // los chats más recientes (con un minuto de margen para el backlog).
+        scheduleContactPhotoBackfill(current.accountId, bound.sessionId);
 
         io.to(current.accountId).emit('ready', {
           phoneNumber: linked,
@@ -2872,6 +2897,10 @@ app.post('/delete-chat', express.json(), verifyHttpAuth(), async (req, res) => {
       return res.status(403).json({ error: 'Unauthorized' });
     }
 
+    // Una revisión de la foto de perfil en vuelo no puede volver a subir la
+    // foto después de que borremos la carpeta.
+    forgetContactPhoto(accountId, sessionId, phoneNumber);
+
     // Paso 1: Storage primero. Si esto falla, preferimos quedarnos con el chat
     // doc visible (recuperable desde la UI) en vez de archivos huérfanos sin doc.
     const storagePrefix = `${ACCOUNTS_COLLECTION}/${accountId}/whatsapp_sessions/${sessionId}/chats/${phoneNumber}/`;
@@ -3926,6 +3955,7 @@ httpServer.listen(PORT, async () => {
   console.log(`[Env] ${envLabel} | NODE_ENV=${process.env.NODE_ENV ?? 'undefined'} | Firestore collection: "${ACCOUNTS_COLLECTION}"`);
 
   initSessionSupervisor({ sessions, db, io, startSession });
+  initContactPhotos({ sessions });
   initFollowupCampaigns({
     sessions,
     sendText: (session, chatId, text, sender, messageId) => sendTextAs(session, chatId, text, sender, messageId),

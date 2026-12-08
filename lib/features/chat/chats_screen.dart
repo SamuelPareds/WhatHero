@@ -22,11 +22,13 @@ import 'package:crm_whatsapp/core/services/socket_service.dart';
 import 'package:crm_whatsapp/core/services/storage_service.dart';
 import 'package:crm_whatsapp/core/services/team_presence_service.dart';
 import 'package:crm_whatsapp/core/services/user_prefs_service.dart';
+import 'package:crm_whatsapp/core/utils/contact_photo.dart';
 import 'package:crm_whatsapp/core/utils/hold_cache_until_server.dart';
 import 'package:crm_whatsapp/core/utils/phone_input.dart';
 import 'package:crm_whatsapp/core/utils/phone_search.dart';
 import 'package:crm_whatsapp/core/utils/quick_responses_location.dart';
 import 'package:crm_whatsapp/core/utils/session_phone.dart';
+import 'package:crm_whatsapp/core/widgets/contact_avatar.dart';
 import 'package:crm_whatsapp/core/widgets/layer_visibility.dart';
 import 'package:crm_whatsapp/features/settings.dart';
 import 'package:crm_whatsapp/features/accounts.dart';
@@ -41,6 +43,7 @@ import 'media_vault_screen.dart';
 import 'sticky_day_header.dart' show calendarDaysAgo;
 import 'system_back.dart';
 import 'widgets/ai_state_indicator.dart';
+import 'widgets/chat_header_title.dart';
 import 'widgets/chat_nav_stepper.dart';
 import 'widgets/inbox_view_dropdown.dart';
 import 'widgets/message_search_results.dart';
@@ -1556,9 +1559,20 @@ class _ChatsScreenState extends State<ChatsScreen> {
     // Mensajes internos que me escribieron aquí y no he visto.
     final internalUnread = _internalUnreadIn(chatData);
 
+    // La foto sale del id del doc, no de `phoneNumber`: un chat que nació
+    // como LID conserva el LID en ese campo.
+    final photo = contactPhotoOf(
+      chatData: chatData,
+      root: accountsCollection,
+      accountId: widget.accountId,
+      sessionId: widget.sessionId ?? '',
+      chatId: chatDoc.id,
+    );
+
     final tile = _ChatTile(
       phoneNumber: phoneNumber,
       contactName: contactName,
+      photoUrl: photo?.thumbUrl,
       lastMessage: lastMessage,
       lastMessageFromMe: lastMessageFromMe,
       lastMessageDeliveryStatus: lastMessageDeliveryStatus,
@@ -1964,28 +1978,36 @@ class _ChatsScreenState extends State<ChatsScreen> {
             final needsHuman =
                 sessionAiEnabled && aiAutoResponse && unrespondedCount > 0;
 
+            final isNarrow = MediaQuery.of(context).size.width < 600;
+            final showBack = isNarrow || _followupsOpen;
+            final photo = contactPhotoOf(
+              chatData: chatData,
+              root: accountsCollection,
+              accountId: widget.accountId,
+              sessionId: widget.sessionId ?? '',
+              chatId: selectedChatPhone!,
+            );
+
             return Scaffold(
               appBar: AppBar(
                 // En móvil siempre (el chat tapa la lista). En escritorio sólo
                 // con la revisión de seguimiento detrás: es el camino de vuelta
                 // a ella. Mismo método que el atrás del sistema.
-                leading: MediaQuery.of(context).size.width < 600 || _followupsOpen
+                leading: showBack
                     ? IconButton(
                         icon: const Icon(Icons.arrow_back),
                         tooltip: _followupsOpen ? 'Volver a la revisión' : null,
                         onPressed: _closeChat,
                       )
                     : null,
-                title: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      displayName,
-                      style: const TextStyle(fontWeight: FontWeight.bold),
-                      overflow: TextOverflow.ellipsis,
-                      maxLines: 1,
-                    ),
+                // Pegado a la flecha, como WhatsApp: cada dp es del nombre.
+                titleSpacing: showBack ? 0 : null,
+                title: ChatHeaderTitle(
+                  name: displayName,
+                  initial: avatarInitial(displayName),
+                  photoUrl: photo?.thumbUrl,
+                  onTap: () => _showContactInfo(selectedChatPhone!),
+                  subtitle:
                     // Subtítulo con prioridad:
                     //   cancelado (3s) > ciclo IA > "tu turno" > vacío.
                     // El flash de cancelación gana siempre durante su ventana
@@ -2067,7 +2089,6 @@ class _ChatsScreenState extends State<ChatsScreen> {
                         );
                       },
                     ),
-                  ],
                 ),
                 actions: [
                   // Recorrer la cola congelada sin volver a la lista. Sólo
@@ -2113,12 +2134,17 @@ class _ChatsScreenState extends State<ChatsScreen> {
                       );
                     },
                   ),
-                  IconButton(
-                    icon: const Icon(Icons.info_outline, size: 20),
-                    onPressed: () {
-                      _showContactInfo(selectedChatPhone!);
-                    },
-                  ),
+                  // En celular la info se abre tocando el encabezado (como
+                  // WhatsApp): el ⓘ le quitaba al nombre el espacio que
+                  // necesita junto a las flechas de la cola.
+                  if (!isNarrow)
+                    IconButton(
+                      icon: const Icon(Icons.info_outline, size: 20),
+                      tooltip: 'Info. del contacto',
+                      onPressed: () {
+                        _showContactInfo(selectedChatPhone!);
+                      },
+                    ),
                 ],
                 // Franja inferior 2px con cuatro modos (misma prioridad que
                 // el subtítulo para mantenerlos sincronizados):
@@ -2917,6 +2943,8 @@ class _LabelFilterChip extends StatelessWidget {
 class _ChatTile extends StatelessWidget {
   final String phoneNumber;
   final String contactName;
+  // Foto de perfil (preview de 96 px). null = se pinta la inicial.
+  final String? photoUrl;
   final String lastMessage;
   // Dirección del último mensaje. true → ✓ antes del preview (salió de
   // nosotros); false → sin marca (habló el cliente, igual que WhatsApp).
@@ -2954,6 +2982,7 @@ class _ChatTile extends StatelessWidget {
   const _ChatTile({
     required this.phoneNumber,
     required this.contactName,
+    required this.photoUrl,
     required this.lastMessage,
     required this.lastMessageFromMe,
     required this.lastMessageDeliveryStatus,
@@ -3005,7 +3034,6 @@ class _ChatTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final displayName = contactName.isNotEmpty ? contactName : phoneNumber;
-    final avatarLetter = displayName.substring(0, 1).toUpperCase();
 
     return GestureDetector(
       onTap: onTap,
@@ -3025,23 +3053,10 @@ class _ChatTile extends StatelessWidget {
             Stack(
               clipBehavior: Clip.none,
               children: [
-                Container(
-                  width: 52,
-                  height: 52,
-                  decoration: BoxDecoration(
-                    color: primaryAqua.withValues(alpha: 0.2),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Center(
-                    child: Text(
-                      avatarLetter,
-                      style: const TextStyle(
-                        color: primaryAqua,
-                        fontWeight: FontWeight.w700,
-                        fontSize: 20,
-                      ),
-                    ),
-                  ),
+                ContactAvatar(
+                  initial: avatarInitial(displayName),
+                  photoUrl: photoUrl,
+                  size: 52,
                 ),
                 if (unrespondedCount > 0)
                   Positioned(

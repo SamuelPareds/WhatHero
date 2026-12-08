@@ -2,7 +2,10 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:cloud_firestore/cloud_firestore.dart';
 import 'package:crm_whatsapp/core.dart';
+import 'package:crm_whatsapp/core/utils/contact_photo.dart';
 import 'package:crm_whatsapp/core/utils/phone_input.dart';
+import 'package:crm_whatsapp/core/widgets/contact_avatar.dart';
+import 'package:crm_whatsapp/features/chat/widgets/fullscreen_image.dart';
 import 'package:crm_whatsapp/features/chat/widgets/label_chip.dart';
 import 'package:crm_whatsapp/features/chat/widgets/labels_selector_sheet.dart';
 import 'package:crm_whatsapp/features/chat/widgets/note_editor_dialog.dart';
@@ -99,6 +102,13 @@ class ContactInfoPanel extends StatelessWidget {
                         phoneNumber: phoneNumber,
                         contactName: contactName,
                         remoteJid: chatData?['remoteJid'] as String?,
+                        photo: contactPhotoOf(
+                          chatData: chatData,
+                          root: accountsCollection,
+                          accountId: accountId,
+                          sessionId: sessionId,
+                          chatId: phoneNumber,
+                        ),
                       ),
                       const SizedBox(height: 32),
                       // Nota y etiquetas van arriba: es lo que se viene a
@@ -141,12 +151,17 @@ class ContactInfoHeader extends StatelessWidget {
   /// id del chat es un teléfono o un LID sin resolver (ver [phoneToCopy]).
   final String? remoteJid;
 
+  /// La foto de perfil, si el contacto la tiene visible. Tocarla la abre
+  /// grande; sin ella el avatar es la inicial y no hace nada.
+  final ContactPhoto? photo;
+
   static const String _hiddenNumber = 'WhatsApp no compartió su número';
 
   const ContactInfoHeader({
     required this.phoneNumber,
     required this.contactName,
     required this.remoteJid,
+    this.photo,
     super.key,
   });
 
@@ -201,22 +216,23 @@ class ContactInfoHeader extends StatelessWidget {
 
     return Column(
       children: [
-        Container(
-          width: 80,
-          height: 80,
-          decoration: BoxDecoration(
-            color: primaryAqua.withValues(alpha: 0.2),
-            borderRadius: BorderRadius.circular(20),
-          ),
-          child: Center(
-            child: Text(
-              initial,
-              style: const TextStyle(
-                color: primaryAqua,
-                fontWeight: FontWeight.w700,
-                fontSize: 36,
-              ),
-            ),
+        GestureDetector(
+          key: const ValueKey('contact-info-avatar'),
+          // Sin acciones de guardar o copiar: el enlace lleva un token que
+          // sirve para siempre a quien lo reciba.
+          onTap: photo == null
+              ? null
+              : () => openFullscreenImage(context, photo!.fullUrl),
+          child: ContactAvatar(
+            initial: initial,
+            size: 80,
+            rounded: true,
+            // La chica ya está en memoria por la lista: se ve al instante
+            // mientras llega la de 640 px.
+            lowResUrl: photo?.thumbUrl,
+            photoUrl: photo?.fullUrl,
+            decodeWidth:
+                (80 * MediaQuery.devicePixelRatioOf(context)).round(),
           ),
         ),
         const SizedBox(height: 24),

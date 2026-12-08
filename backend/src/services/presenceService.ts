@@ -31,12 +31,23 @@ import {
 const registry = new PresenceRegistry();
 let io: Server | null = null;
 
+/**
+ * Lo que otros servicios quieren saber de la presencia. Hoy: un operador abrió
+ * un chat (las fotos de perfil revisan la de ese contacto). Se pasa al iniciar
+ * para que este archivo siga sin tocar Firestore.
+ */
+export interface PresenceHooks {
+  onChatOpened?: (accountId: string, sessionId: string, chatId: string) => void;
+}
+let hooks: PresenceHooks = {};
+
 // Si el token bucket frena un set, el ÚLTIMO estado se aplica igual cuando
 // haya ficha: tirarlo dejaría al equipo viendo un chat que ya no es.
 const DEFER_MS = 250;
 
-export function initPresence(server: Server): void {
+export function initPresence(server: Server, presenceHooks: PresenceHooks = {}): void {
   io = server;
+  hooks = presenceHooks;
 }
 
 function broadcast(rooms: Iterable<string>): void {
@@ -138,6 +149,15 @@ async function handleSet(
     composing: parsed.composing,
   });
   broadcast(changedRooms);
+
+  // Después del chequeo de acceso: sólo cuenta quien puede ver esa sesión.
+  if (parsed.chatId) {
+    try {
+      hooks.onChatOpened?.(accountId, parsed.sessionPhone, parsed.chatId);
+    } catch (error) {
+      console.warn('[Presence] onChatOpened falló:', error);
+    }
+  }
 }
 
 // ¿Un operador tiene texto escrito en ese chat? La IA en "esperando…" no

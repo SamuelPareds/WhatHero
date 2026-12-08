@@ -489,6 +489,51 @@ Tocar el número en *Info. del contacto* copia **`+525561642726`**: código de p
 
 ---
 
+## 🖼️ Fotos de perfil de los contactos
+
+Cada contacto era un círculo aqua con su inicial. Ahora la lista, el encabezado del chat y la info del contacto muestran su foto de WhatsApp, cuando la tiene y es visible para el número del negocio (muchos la ocultan: ahí sigue la inicial). Lo pidió el producto para que el operador reconozca a sus clientes como en WhatsApp.
+
+### Se copia a Storage, no se enlaza
+`sock.profilePictureUrl` devuelve una URL de `pps.whatsapp.net` firmada que **caduca** y, casi seguro, **sin CORS**: en web (CanvasKit) no se pintaría. El backend la baja y la sube a `{accounts}/{aid}/whatsapp_sessions/{sid}/chats/{chatId}/profile/thumb.jpg` (96 px, lista y encabezado) y `full.jpg` (640 px, info y visor), con `Cache-Control: private, max-age=31536000`.
+- **Dentro de `chats/{chatId}/` a propósito:** `/delete-chat` y la eliminación de la sesión la borran sin saber que existe.
+- **Dos tamaños porque en móvil `Image.network` no tiene caché de disco:** un arranque en frío con 15 filas baja ~75 KB en vez de ~900 KB. No hizo falta `cached_network_image`.
+- **Rutas fijas y token nuevo en cada subida:** la URL cambia con cada foto, así que ninguna caché sirve la anterior y no se acumulan versiones.
+
+### En el doc del chat va sólo un token
+`profilePhoto: {token, hash, checkedAt}`. Sin `token` = no hay foto visible. La app arma la URL con la misma ruta (`contactPhotoOf`, `lib/core/utils/contact_photo.dart`; tests en `test/contact_photo_test.dart` y `contactPhotos.test.ts` comparan **la misma URL literal**: si una ruta cambia, la otra también).
+- **Por qué no la URL:** `_listenChats` baja la colección entera; dos URLs serían ~1,5 MB más por carga en una sesión de 3 000 chats. Y las reglas dejan a cualquier miembro escribir campos del chat: con un token (validado como UUID) lo peor que puede hacer es que se vea la inicial, no que la app cargue una imagen de otro sitio.
+- **La ruta sale del id del doc, nunca de `phoneNumber`:** un chat que nació como LID conserva el LID en ese campo.
+- El bucket es el de `Firebase.app().options` en la app y `FIREBASE_STORAGE_BUCKET` (default el mismo) en el backend. Si Railway apuntara a otro bucket, ninguna foto cargaría.
+
+### Cuándo se pregunta (`contactPhotoService.ts`, reglas puras en `contactPhotos.ts`)
+Consultar fotos en masa desde un dispositivo vinculado es la firma de un scraper, y el bloqueo lo paga el número del cliente. **Sólo se pregunta por chats que existen**, de a una (≥2 s entre consultas), con tope de 300 revisiones al día por sesión.
+- **Disparadores:** un mensaje guardado (entrante o saliente, en `saveMessageToFirestore`, tras el `set` del chat), un operador que abre el chat (la presencia, ver *👥 Presencia del equipo*) y el aviso de WhatsApp `contacts.update {imgUrl: 'changed' | 'removed'}` (hasta ahora se descartaba porque `extractContactInfo` exige `name`). El id del aviso puede ser un LID y se resuelve con `resolveChatIdForJid`, igual que un mensaje.
+- **Al conectar,** una vez por proceso y 60 s después (para no competir con el backlog), los 50 chats más recientes. Es lo que eligió el producto: la parte de arriba de la lista con foto desde el primer día, el resto conforme hay actividad. **No recorrer la lista entera.**
+- **TTL:** 3 días con foto, 7 sin foto (casi siempre está oculta). Un aviso de "cambió" se salta el TTL pero no más de una vez cada 10 min por chat. "Quitó" no consulta nada: borra nuestra copia.
+- **Una revisión:** preview → misma huella (`hash`) que la guardada: sólo se anota `checkedAt`. Otra huella: también el tamaño completo, se suben los dos y se escribe el token nuevo.
+- **Errores** (el código del IQ viene en `err.data`): 401/404 = sin foto visible; 429 = pausa la sesión entera 60 min con un log `⚠️`; lo demás (timeout, conexión) reintenta ese chat en 30 min.
+- El doc del chat se lee **una vez por chat y arranque**; después vive en memoria (≤5 000 chats por sesión).
+- **Cloud API no expone la foto de los clientes:** esas sesiones se quedan con la inicial y no consultan nada. La línea anterior de un cambio de número tampoco.
+
+### Lo que no se puede romper
+- **Sólo `update` sobre el chat, nunca `set(merge)`:** un chat borrado mientras se revisaba no puede renacer.
+- **Si el contacto oculta o quita su foto, dejamos de mostrarla:** se anota sin token y se borran los archivos.
+- **Contador por chat contra `/delete-chat`:** `forgetContactPhoto` lo sube antes de borrar la carpeta, y una revisión que lo ve cambiar no escribe y borra lo que alcanzó a subir.
+- **Consolidación de LID:** la foto no viaja al chat del teléfono (sus archivos viven en la carpeta del LID). Se borran **sólo** `profile/thumb.jpg` y `full.jpg` del LID, nunca `chats/{lid}/`: los mensajes movidos siguen apuntando a su media ahí. El chat del teléfono la vuelve a pedir.
+- El hash compara los bytes del preview. Si algún día WhatsApp sirviera bytes distintos para la misma foto, se resubiría en cada revisión (el log diría "foto actualizada" una y otra vez): ahí habría que comparar la ruta de la URL sin la query.
+
+### En la app
+- **`ContactAvatar`** (`lib/core/widgets/contact_avatar.dart`): la inicial siempre debajo, la foto encima (`gaplessPlayback`, sin `errorBuilder` visible). Si no carga, se ve la inicial. No usar `cacheWidth` en la chica: en móvil se bajaría dos veces.
+- **Lista:** el token se lee en `_buildChatTile`, que ya llama a `data()` una vez por fila construida. **Nunca en los contadores, los filtros ni `navOrder`.**
+- **Encabezado del chat (`ChatHeaderTitle`):** foto + nombre + subtítulo de la IA. Tocarlo abre la info del contacto, como en WhatsApp. **En celular (<600 dp) el ⓘ se quitó:** con la foto, al nombre le quedaban ~22 dp junto a las flechas de la cola. En escritorio el ⓘ se queda.
+- **Info del contacto:** la foto chica (ya en memoria por la lista) debajo de la grande; tocarla abre `FullscreenImage` **sin botones de guardar ni copiar** (el enlace lleva un token que sirve para siempre a quien lo reciba). `FullscreenImage` (`widgets/fullscreen_image.dart`) es el mismo visor de las fotos del chat.
+
+**Despliegue:** backend → app. Sin reglas ni índices nuevos; las apps viejas ignoran `profilePhoto`.
+
+**Fase 2 (no está hecho):** foto en la sección "Mensajes" del buscador, en las tarjetas de seguimiento y en "Para ti" (con un lookup sobre `_chats.value` que llame `data()` sólo a los docs encontrados), y la foto en los push.
+
+---
+
 ## 📋 La lista de chats sólo se pinta con lo que confirma el servidor
 
 Al pasar de una sesión a otra desde *Mis Cuentas*, la lista aparecía medio segundo con **puros chats pendientes**, todos con su badge naranja, y después se completaba en orden. El operador creía tener una montaña de chats sin contestar.
@@ -577,7 +622,7 @@ Por eso el stepper del AppBar (`ChatNavStepper`, ↑ 4/12 ↓) **no camina la li
     - **Costo conocido y aceptado:** con texto escrito, el atajo no navega hasta que envías o vacías el composer. Navegar ahí tiraba el borrador de todos modos. Sin foco en el input (tocar la conversación hace `unfocus()`) vuelve a navegar aunque haya texto: ahí las flechas no tienen nada que editar.
 - **Un test que enfoca a mano lo que el app no enfoca es un test que miente.** El primero pasaba con `autofocus: true` en su `TextField` y por eso no vio nada. El grupo *el foco no manda* de `test/chat_nav_stepper_test.dart` reproduce cada escape: escribir y borrar, tocar la conversación dos veces, foco estacionado en la raíz. También fija los dos apagados: una ruta encima y `enabled: false`.
 
-**Cuidado con el ancho del AppBar:** el stepper comparte fila con el nombre del contacto, el toggle de IA y el botón de info. `test/chat_nav_stepper_test.dart` fija que quepa en un teléfono de 360dp con un nombre largo; si engorda, ese test revienta con un `RenderFlex overflow` en vez de degradar el título en silencio.
+**Cuidado con el ancho del AppBar:** el stepper comparte fila con la foto y el nombre del contacto (`ChatHeaderTitle`) y el toggle de IA; en celular el ⓘ ya no está (ver *🖼️ Fotos de perfil*). `test/chat_nav_stepper_test.dart` arma ese AppBar con el encabezado real, fija que quepa en un teléfono de 360dp con un nombre largo y que al nombre le queden ≥64 dp con el contador "128/340". Si algo engorda, revienta con un `RenderFlex overflow` o con ese ancho, en vez de degradar el título en silencio.
 
 **Fase 2 (no está hecho):** "siguiente y marcar Listo" en un gesto para el filtro *Pendientes* (un tap accidental cerraría un pendiente real), y auto-scroll de la lista al chat activo en desktop.
 
@@ -706,6 +751,8 @@ Cubre lo que la presencia no alcanza: dos personas escriben a la vez, una envía
 - **Sobre el composer** (`TeamPresenceBanner`, prioridad choque > respondiendo > en el chat): ahí se decide escribir o no, y sigue a la vista aunque subas a leer el historial. **El AppBar no se toca**: tiene su sistema de cuatro modos y el test de 360 dp.
 - **En la lista:** "Ana está respondiendo…" reemplaza la línea de preview (como el "escribiendo…" de WhatsApp) y una inicial violeta abajo a la derecha del avatar dice que alguien está dentro (arriba a la derecha es de los pendientes).
 - Las reglas viven en `test/reply_collision_test.dart`, `test/presence_reporter_test.dart`, `test/team_presence_service_test.dart` y `backend/src/services/presenceRegistry.test.ts` (`cd backend && npm test`).
+
+**Abrir un chat también pide su foto de perfil:** `handleSet` llama al `onChatOpened` que recibe `initPresence` (después del chequeo de acceso), y las fotos revisan la de ese contacto si le toca (ver *🖼️ Fotos de perfil*). Va como callback para que `presenceService.ts` siga sin tocar Firestore.
 
 **La IA espera a quien escribe:** mientras un operador tiene texto en ese chat, la IA en "esperando…" no dispara (ver *La espera vive en `aiBuffer.ts`*). El riesgo de "el operador abandona y el cliente queda sin respuesta" lo acota la propia presencia: borrar, salir, ocultar la app o 3 min sin actividad sueltan el turno.
 

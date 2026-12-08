@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:crm_whatsapp/core.dart';
 import 'package:crm_whatsapp/core/services/api_client.dart';
 import 'package:crm_whatsapp/features/chat/widgets/delivery_tick.dart';
+import 'package:crm_whatsapp/features/chat/widgets/fullscreen_image.dart';
 import 'package:crm_whatsapp/features/chat/widgets/fullscreen_video.dart';
 import 'package:crm_whatsapp/features/chat/widgets/media_actions.dart';
 
@@ -370,24 +371,19 @@ class _MessageBubbleState extends State<MessageBubble> {
   // `withActions: false` es para los stickers, que reusan este mismo visor:
   // son webp y iOS los rechaza en Fotos, así que no les ofrecemos guardarlos.
   void _openFullscreen(String url, {bool withActions = true}) {
-    Navigator.of(context).push(
-      PageRouteBuilder(
-        opaque: false,
-        barrierColor: Colors.black,
-        pageBuilder: (_, __, ___) => _FullscreenImage(
-          url: url,
-          actions: withActions
-              ? [
-                  MediaActionButtons(
-                    url: url,
-                    isVideo: false,
-                    fileNameHint: widget.mediaFileName,
-                    timestamp: widget.timestamp,
-                  ),
-                ]
-              : const [],
-        ),
-      ),
+    openFullscreenImage(
+      context,
+      url,
+      actions: withActions
+          ? [
+              MediaActionButtons(
+                url: url,
+                isVideo: false,
+                fileNameHint: widget.mediaFileName,
+                timestamp: widget.timestamp,
+              ),
+            ]
+          : const [],
     );
   }
 
@@ -1990,50 +1986,4 @@ class _LinkifiedTextState extends State<_LinkifiedText> {
 
   @override
   Widget build(BuildContext context) => Text.rich(_rootSpan);
-}
-
-// Visor fullscreen con zoom/pan. Sin deps extra: usamos el InteractiveViewer
-// que ya viene en Flutter.
-class _FullscreenImage extends StatelessWidget {
-  final String url;
-
-  // Acciones del AppBar. Van por parámetro y no armadas acá adentro porque el
-  // visor no sabe qué está mostrando: quien lo abre decide si hay botones
-  // (los stickers no los llevan).
-  final List<Widget> actions;
-
-  const _FullscreenImage({required this.url, this.actions = const []});
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      backgroundColor: Colors.black,
-      appBar: AppBar(
-        backgroundColor: Colors.transparent,
-        elevation: 0,
-        iconTheme: const IconThemeData(color: Colors.white),
-        actions: actions,
-      ),
-      body: Center(
-        child: InteractiveViewer(
-          minScale: 0.5,
-          maxScale: 4,
-          child: Image.network(
-            url,
-            fit: BoxFit.contain,
-            loadingBuilder: (_, child, progress) {
-              if (progress == null) return child;
-              return const CircularProgressIndicator(
-                valueColor: AlwaysStoppedAnimation<Color>(primaryAqua),
-              );
-            },
-            errorBuilder: (_, __, ___) => const Text(
-              'No se pudo cargar la imagen',
-              style: TextStyle(color: Colors.white70),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
 }

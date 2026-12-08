@@ -10,6 +10,7 @@ import { WHATSAPP_SENDER } from './senderResolver';
 import { defaultSessionAlias } from './sessionTarget';
 import { clearSessionGone } from './sessionSupervisor';
 import { rememberOutgoingChat } from './baileysReceipts';
+import { deleteContactPhotoFiles, forgetContactPhoto, noteChatActivity } from './contactPhotoService';
 
 // Lazy evaluation: getDb() is called only after Firebase is initialized
 function getDb() {
@@ -998,6 +999,10 @@ export async function saveMessageToFirestore(
     }
     await chatDocRef.set(chatDocPayload, { merge: true });
 
+    // Foto de perfil del contacto: si le toca revisión, se encola (no espera ni
+    // lanza). Va después del `set` porque la revisión sólo escribe con `update`.
+    noteChatActivity({ accountId, sessionId, chatId: phoneNumber, remoteJid, session });
+
     // Also update the session document with the latest lastMessage info
     const sessionDocRef = getDb()
       .collection(ACCOUNTS_COLLECTION)
@@ -1174,6 +1179,17 @@ async function repointInternalMessages(
   console.log(`[Consolidate] ${snap.size} mensajes internos movidos de ${fromChatId} a ${toChatId}`);
 }
 
+// La foto del chat LID se queda en su carpeta: se borran SÓLO sus dos archivos.
+// Nunca la carpeta `chats/{lid}/`: los mensajes movidos siguen apuntando a su
+// media ahí. Lo que sabíamos de los dos chats se olvida para releerlo.
+async function forgetMovedContactPhoto(accountId: string, sessionId: string, lid: string, phoneNumber: string) {
+  forgetContactPhoto(accountId, sessionId, lid);
+  forgetContactPhoto(accountId, sessionId, phoneNumber);
+  await deleteContactPhotoFiles(accountId, sessionId, lid).catch((error) => {
+    console.warn(`[Consolidate] No se pudo borrar la foto del LID ${lid}:`, error);
+  });
+}
+
 // Consolidate duplicate chats when LID-to-Phone mapping is discovered
 // If a chat exists under a LID identifier, migrate it to the real phone number
 export async function consolidateLIDChat(
@@ -1238,13 +1254,16 @@ export async function consolidateLIDChat(
       // Delete LID chat document
       await repointInternalMessages(accountId, sessionId, lid, phoneNumber);
       await lidChatRef.delete();
+      await forgetMovedContactPhoto(accountId, sessionId, lid, phoneNumber);
       console.log(`[Consolidate] Deleted LID chat document for ${lid}`);
     } else {
       // Simple rename: only LID chat exists
       console.log(`[Consolidate] Phone chat doesn't exist, renaming LID chat to ${phoneNumber}`);
 
-      // Copy all data from LID to phone number
-      await phoneChatRef.set(lidChatData, { merge: true });
+      // Copy all data from LID to phone number. La foto no viaja: sus archivos
+      // viven en la carpeta del LID. El chat nuevo la vuelve a pedir.
+      const { profilePhoto: _lidPhoto, ...lidChatRest } = lidChatData;
+      await phoneChatRef.set(lidChatRest, { merge: true });
 
       // Fetch and copy all messages
       const lidMessagesRef = lidChatRef.collection('messages');
@@ -1260,6 +1279,7 @@ export async function consolidateLIDChat(
       // Delete LID chat
       await repointInternalMessages(accountId, sessionId, lid, phoneNumber);
       await lidChatRef.delete();
+      await forgetMovedContactPhoto(accountId, sessionId, lid, phoneNumber);
       console.log(`[Consolidate] Renamed LID chat ${lid} → ${phoneNumber}, migrated ${lidMessagesSnapshot.size} messages`);
     }
   } catch (error) {

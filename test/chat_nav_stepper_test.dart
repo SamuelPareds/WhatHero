@@ -1,15 +1,20 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:crm_whatsapp/features/chat/widgets/chat_header_title.dart';
 import 'package:crm_whatsapp/features/chat/widgets/chat_nav_stepper.dart';
 
 // El stepper vive en `AppBar.actions`, donde el ancho es un recurso peleado:
-// comparte fila con el toggle de IA, el botón de info y el nombre del contacto.
-// Estas pruebas fijan lo que no se puede romper sin darse cuenta — que quepa en
-// un teléfono chico y que las flechas de los extremos estén muertas.
+// comparte fila con el toggle de IA y con el encabezado (foto + nombre del
+// contacto). Estas pruebas fijan lo que no se puede romper sin darse cuenta —
+// que quepa en un teléfono chico, que el nombre se siga leyendo y que las
+// flechas de los extremos estén muertas.
 void main() {
-  // AppBar realista: back + título largo + stepper + los dos IconButton que ya
-  // vivían ahí. Si el stepper engorda, esto revienta con un RenderFlex overflow.
+  // El AppBar del chat en celular, como lo arma ChatsScreen: flecha atrás,
+  // título pegado a ella, encabezado real (ChatHeaderTitle) y, en las
+  // acciones, el stepper y el toggle de IA. Sin ⓘ: por debajo de 600 dp la
+  // info se abre tocando el encabezado. Si el stepper engorda, esto revienta
+  // con un RenderFlex overflow.
   Widget appBarWith(Widget stepper, {required Size size}) {
     return MediaQuery(
       data: MediaQueryData(size: size),
@@ -17,15 +22,17 @@ void main() {
         home: Scaffold(
           appBar: AppBar(
             leading: const BackButton(),
-            title: const Text('María Fernanda Rodríguez',
-                overflow: TextOverflow.ellipsis, maxLines: 1),
+            titleSpacing: 0,
+            title: ChatHeaderTitle(
+              name: 'María Fernanda Rodríguez',
+              initial: 'M',
+              subtitle: const Text('tu turno'),
+              onTap: () {},
+            ),
             actions: [
               stepper,
               IconButton(
                   icon: const Icon(Icons.face_retouching_natural, size: 20),
-                  onPressed: () {}),
-              IconButton(
-                  icon: const Icon(Icons.info_outline, size: 20),
                   onPressed: () {}),
             ],
           ),
@@ -71,6 +78,31 @@ void main() {
 
     expect(tester.takeException(), isNull);
     expect(find.text('128/340'), findsOneWidget);
+  });
+
+  // Con la foto en el encabezado y el ⓘ todavía ahí, al nombre le quedaban
+  // ~22 dp: dos letras. Quitar el ⓘ en celular es lo que paga la foto: con el
+  // contador más ancho quedan ~70 dp (unas 8 letras con la fuente real). Si
+  // algo nuevo entra al AppBar, este número es el que se va a comer.
+  testWidgets('con la foto y el contador más ancho, el nombre se sigue leyendo',
+      (tester) async {
+    tester.view.physicalSize = const Size(360, 800);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.reset);
+
+    await tester.pumpWidget(appBarWith(
+      ChatNavStepper(
+        position: 128,
+        total: 340,
+        onPrev: () {},
+        onNext: () {},
+      ),
+      size: const Size(360, 800),
+    ));
+
+    final nameWidth =
+        tester.getSize(find.byKey(const ValueKey('chat-header-name'))).width;
+    expect(nameWidth, greaterThanOrEqualTo(64));
   });
 
   testWidgets('las flechas de los extremos no disparan nada', (tester) async {
