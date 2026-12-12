@@ -1003,6 +1003,34 @@ Eso además desactiva una bomba: la rama `408 && !session.sessionId` borraba `au
 
 ---
 
+## 📡 Recepción en vivo (el `<status>` y los lotes offline)
+
+Del 11 al 12-dic-2026 Naya Studio estuvo `connected` sin recibir nada en vivo. Los mensajes de los clientes, y también lo que contestaban desde el teléfono, entraban **en lotes cada ~50 min**, con hasta 3 h de atraso. Lo que salía del CRM sí salía. La IA dejó de contestar, pero no por ella: todo llegaba rancio (>15 min, ver *Ingesta*) y quedaba pendiente sin pasar por la IA. El operador lo vivió como "ya no entran mensajes y todo pasa al humano". Ni la app ni el log decían nada.
+
+**No hubo deploy nuestro.** WhatsApp empezó a mandarle a algunas cuentas un stanza nuevo, y Baileys 7.0.0-rc.9 tenía dos bugs que se alimentan entre sí. Los dos ya estaban arreglados upstream y se portaron a `backend/patches/@whiskeysockets+baileys+7.0.0-rc.9.patch` (cada cambio lleva `[WhatHero patch]` y el número de PR):
+
+1. **El `<status>` sin ack** ([#2858](https://github.com/WhiskeySockets/Baileys/issues/2858) → PR #2958, 7.0.1). WhatsApp manda los estados de los contactos como un stanza `<status>`. rc.9 no lo manejaba y nunca lo confirmaba. Mientras no se confirma, el servidor retiene los pendientes y todo lo que llega en vivo, y a los ~50 min corta con `Stream Errored (ack)`. Al reconectar lo reenvía y el ciclo se repite. El parche lo pasa por `handleMessage` (`CB:status` en `messages-recv.js`): Baileys lo confirma y nuestro filtro `isConversationalJid` lo descarta antes de Firestore.
+2. **Un solo lote de pendientes** ([#2954](https://github.com/WhiskeySockets/Baileys/issues/2954) → PR #3014, 7.2.0). Al conectar, rc.9 pedía un `offline_batch` de 100 y nunca otro. Con más pendientes, el servidor retiene el resto, **en vivo incluido**, hasta la siguiente reconexión. El parche (`socket.js`) sigue pidiendo lotes hasta `<ib><offline/>`, como WhatsApp Web.
+3. **Blindaje del procesador offline** (como 7.0.2): un stanza que lanzaba error dejaba la cola trabada el resto de la conexión.
+
+Además, rc.9 retiene sus eventos hasta `<ib><offline/>`, y si no llega los suelta por timeout a los 30 s. Por eso cada lote se escribía ~30 s después de un `connected_at` nuevo.
+
+### Cómo reconocerlo
+- **En Firestore:** el `createTime` del doc del mensaje menos su `timestamp` es el atraso de llegada. Sano es 0. En el incidente, los mensajes se escribían todos en el mismo minuto, cada ~50 min, y `connected_at` cambiaba con cada lote.
+- **En el log de Baileys:** `Stream Errored (ack)` a los ~50 min de cada `open`, y `offline preview received` sin su `handled N offline messages/notifications`. Con `BAILEYS_LOG_LEVEL=warn` no se ven.
+- **El vigilante (`armCatchUpWatch` en `sessionSupervisor.ts`, tests en `sessionSupervisor.test.ts`)**: si un socket lleva 2 min abierto sin `receivedPendingNotifications`, deja `⚠️ [Supervisor] … WhatsApp está reteniendo los mensajes en vivo`. Si después se recupera, lo dice con un `✅`. **Sólo avisa, a propósito:** si la causa persiste, cada socket nuevo nace sordo y un reinicio automático entraría en bucle. Es el log que faltó en el incidente.
+
+### Al tocar Baileys
+**Subir a 7.2.1 está pendiente** y no se hizo junto al arreglo para no correr una migración con producción caída. Trae los tres arreglos, avisos de seguridad (7.0.2) y arreglos de LID. Lo que hay que resolver antes:
+- 7.0.2 renombra los archivos de llaves (`:` → `-`): probar que el `auth_info` actual sigue sirviendo sin re-escanear.
+- libsignal 7 viene reescrito.
+- Desde 7.1.0 Baileys **reconecta solo**, y eso choca con el supervisor ("Baileys informa, el supervisor decide").
+- `useMultiFileAuthState` queda obsoleto.
+
+Al subir, el parche se borra entero, pero antes hay que comprobar que la versión nueva trae los tres arreglos y el de `decode-wa-message.js` (el `messageSecret` de los mensajes del propio teléfono).
+
+---
+
 ## 📲 Cambiar de número (la sesión se queda, el número cambia)
 
 Un cliente pierde su línea (en México por no registrarla, por bloqueo de WhatsApp, por robo) y consigue otra. Antes, vincular la nueva abría una sesión vacía y la vieja se quedaba "Desvinculada" con todo el historial, y la configuración había que rehacerla. Ahora **el número nuevo entra en la misma sesión**: chats, mensajes, notas, etiquetas, respuestas rápidas, asistente, reglas y permisos del equipo siguen ahí.

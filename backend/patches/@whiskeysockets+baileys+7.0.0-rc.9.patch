@@ -1,3 +1,153 @@
+diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
+index f2e2e10..6fa6fae 100644
+--- a/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
++++ b/node_modules/@whiskeysockets/baileys/lib/Socket/messages-recv.js
+@@ -1189,7 +1189,15 @@ export const makeMessagesRecvSocket = (config) => {
+                         onUnexpectedError(new Error(`unknown offline node type: ${type}`), 'processing offline node');
+                         continue;
+                     }
+-                    await nodeProcessor(node);
++                    // [WhatHero patch] like 7.0.2: one stanza that throws must not stop
++                    // the queue. Before, the rejection left isProcessing = true and every
++                    // later offline stanza of this connection went unprocessed (and unacked).
++                    try {
++                        await nodeProcessor(node);
++                    }
++                    catch (error) {
++                        onUnexpectedError(error, 'processing offline node');
++                    }
+                 }
+                 isProcessing = false;
+             };
+@@ -1217,6 +1225,14 @@ export const makeMessagesRecvSocket = (config) => {
+     ws.on('CB:receipt', async (node) => {
+         await processNode('receipt', node, 'handling receipt', handleReceipt);
+     });
++    // [WhatHero patch] port of Baileys PR #2958 (7.0.1), fixes issue #2858.
++    // WhatsApp delivers contacts' status updates as a <status> stanza shaped like a
++    // status@broadcast <message>. Until it is acked, the server stops delivering the
++    // offline backlog and every live message and receipt queued behind it, and ~50 min
++    // later closes the stream with `Stream Errored (ack)`.
++    ws.on('CB:status', async (node) => {
++        await processNode('message', node, 'processing status', handleMessage);
++    });
+     ws.on('CB:notification', async (node) => {
+         await processNode('notification', node, 'handling notification', handleNotification);
+     });
+diff --git a/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js b/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js
+index fe1aa7f..ac11338 100644
+--- a/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js
++++ b/node_modules/@whiskeysockets/baileys/lib/Socket/socket.js
+@@ -264,6 +264,64 @@ export const makeSocket = (config) => {
+     let keepAliveReq;
+     let qrTimer;
+     let closed = false;
++    // [WhatHero patch] port of Baileys PR #3014 (7.2.0), fixes issue #2954.
++    // The server delivers the offline catch-up one batch per offline_batch request
++    // and holds the rest, live stanzas included, until asked again. rc.9 asked once,
++    // so a session with >100 pending items stayed "open" but deaf until the next
++    // reconnect. WA Web (WAWebOfflineHandler) asks for the next batch as soon as the
++    // previous one has arrived, so keep asking until the offline end marker comes.
++    const OFFLINE_BATCH_SIZE = 100;
++    const OFFLINE_BATCH_DEBOUNCE_MS = 100;
++    /** true between the offline_preview and the offline end marker of the current connection */
++    let offlineCatchUpActive = false;
++    /** offline stanzas received since the last offline_batch request */
++    let offlineStanzasSinceRequest = 0;
++    let offlineBatchTimer;
++    const requestOfflineBatch = async () => {
++        offlineStanzasSinceRequest = 0;
++        try {
++            await sendNode({
++                tag: 'ib',
++                attrs: {},
++                content: [{ tag: 'offline_batch', attrs: { count: OFFLINE_BATCH_SIZE.toString() } }]
++            });
++        }
++        catch (error) {
++            logger.warn({ error }, 'failed to request offline batch');
++            // a lost request would stall the catch-up while the socket stays open
++            if (offlineCatchUpActive && !closed && ws.isOpen) {
++                clearTimeout(offlineBatchTimer);
++                offlineBatchTimer = setTimeout(() => {
++                    offlineBatchTimer = undefined;
++                    if (offlineCatchUpActive && !closed) {
++                        void requestOfflineBatch();
++                    }
++                }, OFFLINE_BATCH_DEBOUNCE_MS);
++            }
++        }
++    };
++    const stopOfflineCatchUp = () => {
++        offlineCatchUpActive = false;
++        offlineStanzasSinceRequest = 0;
++        clearTimeout(offlineBatchTimer);
++        offlineBatchTimer = undefined;
++    };
++    /** counts a stanza of the offline catch-up and asks for the next batch once the current one stops arriving */
++    const noteOfflineStanza = (frame) => {
++        if (!offlineCatchUpActive || frame.attrs?.offline === undefined) {
++            return;
++        }
++        offlineStanzasSinceRequest += 1;
++        clearTimeout(offlineBatchTimer);
++        offlineBatchTimer = setTimeout(() => {
++            offlineBatchTimer = undefined;
++            if (closed || !offlineCatchUpActive || !offlineStanzasSinceRequest) {
++                return;
++            }
++            logger.debug({ received: offlineStanzasSinceRequest }, 'requesting next offline batch');
++            void requestOfflineBatch();
++        }, OFFLINE_BATCH_DEBOUNCE_MS);
++    };
+     /** log & process any unexpected errors */
+     const onUnexpectedError = (err, msg) => {
+         logger.error({ err }, `unexpected error in '${msg}'`);
+@@ -441,6 +499,10 @@ export const makeSocket = (config) => {
+         await noise.decodeFrame(data, frame => {
+             // reset ping timeout
+             lastDateRecv = new Date();
++            // [WhatHero patch] PR #3014: count offline stanzas to ask for the next batch
++            if (!(frame instanceof Uint8Array)) {
++                noteOfflineStanza(frame);
++            }
+             let anyTriggered = false;
+             anyTriggered = ws.emit('frame', frame);
+             // if it's a binary node
+@@ -477,6 +539,8 @@ export const makeSocket = (config) => {
+         logger.info({ trace: error?.stack }, error ? 'connection errored' : 'connection closed');
+         clearInterval(keepAliveReq);
+         clearTimeout(qrTimer);
++        // [WhatHero patch] PR #3014
++        stopOfflineCatchUp();
+         ws.removeAllListeners('close');
+         ws.removeAllListeners('open');
+         ws.removeAllListeners('message');
+@@ -789,11 +853,10 @@ export const makeSocket = (config) => {
+     });
+     ws.on('CB:ib,,offline_preview', async (node) => {
+         logger.info('offline preview received', JSON.stringify(node));
+-        await sendNode({
+-            tag: 'ib',
+-            attrs: {},
+-            content: [{ tag: 'offline_batch', attrs: { count: '100' } }]
+-        });
++        // [WhatHero patch] PR #3014: keep requesting batches until <ib><offline/>
++        stopOfflineCatchUp();
++        offlineCatchUpActive = true;
++        await requestOfflineBatch();
+     });
+     ws.on('CB:ib,,edge_routing', (node) => {
+         const edgeRoutingNode = getBinaryNodeChild(node, 'edge_routing');
+@@ -815,6 +878,8 @@ export const makeSocket = (config) => {
+     });
+     // called when all offline notifs are handled
+     ws.on('CB:ib,,offline', (node) => {
++        // [WhatHero patch] PR #3014: the catch-up is over
++        stopOfflineCatchUp();
+         const child = getBinaryNodeChild(node, 'offline');
+         const offlineNotifs = +(child?.attrs.count || 0);
+         logger.info(`handled ${offlineNotifs} offline messages/notifications`);
 diff --git a/node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js b/node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js
 index 794be80..783ddc6 100644
 --- a/node_modules/@whiskeysockets/baileys/lib/Utils/decode-wa-message.js

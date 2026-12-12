@@ -31,6 +31,8 @@ import {
   sweepFirestoreGhosts,
   armConnectDeadline,
   noteSignOfLife,
+  armCatchUpWatch,
+  noteCatchUpDone,
   clearSessionTimers,
   scheduleReconnect,
   retireSession,
@@ -729,6 +731,12 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
       return;
     }
 
+    // WhatsApp terminó de entregar los pendientes: el socket recibe en vivo.
+    // Llega en un evento propio, casi siempre después del `open`.
+    if (update.receivedPendingNotifications === true) {
+      noteCatchUpDone(sessionKey, current);
+    }
+
     if (qr) {
       // El socket habla: está vivo aunque todavía no esté vinculado. A partir de
       // acá supervisa Baileys con su propio qrTimeout.
@@ -745,6 +753,8 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
       current.currentQR = undefined;
       current.reconnectCount = 0;
       current.lastConnectedAt = Date.now();
+      // Un socket abierto que no recibe sus pendientes está sordo (ver supervisor).
+      armCatchUpWatch(sessionKey, current, generation);
       console.log(`[startSession] Conexión abierta para sessionKey: ${sessionKey}`);
 
       if (sock.user?.id) {

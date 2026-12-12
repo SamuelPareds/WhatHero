@@ -83,6 +83,13 @@ export interface SessionData {
   // desconectada, es la firma exacta de una sesión huérfana: es lo que busca
   // el watchdog.
   reconnectTimer?: NodeJS.Timeout;
+  // Vigilante del "socket sordo" (ver armCatchUpWatch). Un socket abierto que no
+  // termina de recibir sus pendientes no recibe nada en vivo: WhatsApp lo retiene.
+  catchUpTimer?: NodeJS.Timeout;
+  // WhatsApp ya entregó los pendientes de este socket (`receivedPendingNotifications`).
+  catchUpDone?: boolean;
+  // Ya avisamos en el log que este socket está sordo: al recuperarse lo decimos.
+  catchUpWarned?: boolean;
   // Epoch ms en que se creó el socket actual.
   socketStartedAt: number;
   // Epoch ms de la última vez que la sesión llegó a `open`. undefined = nunca.

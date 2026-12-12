@@ -159,12 +159,14 @@ export function teardownSocket(sock: any): void {
   try { sock.ws?.close(); } catch { /* idem */ }
 }
 
-/** Desarma los dos timers de una sesión. Idempotente. */
+/** Desarma los timers de una sesión. Idempotente. */
 export function clearSessionTimers(session: SessionData): void {
   if (session.connectDeadline) clearTimeout(session.connectDeadline);
   if (session.reconnectTimer) clearTimeout(session.reconnectTimer);
+  if (session.catchUpTimer) clearTimeout(session.catchUpTimer);
   session.connectDeadline = undefined;
   session.reconnectTimer = undefined;
+  session.catchUpTimer = undefined;
 }
 
 /**
@@ -197,6 +199,62 @@ export function noteSignOfLife(session: SessionData): void {
   if (!session.connectDeadline) return;
   clearTimeout(session.connectDeadline);
   session.connectDeadline = undefined;
+}
+
+// ---------------------------------------------------------------------------
+// Socket sordo
+// ---------------------------------------------------------------------------
+//
+// El 11-dic-2026 Naya Studio pasó un día "connected" sin recibir nada en vivo:
+// WhatsApp retenía todo hasta que el socket se caía, cada ~50 min, y en cada
+// reconexión entregaba un lote atrasado. La app no mostraba ningún error y en el
+// log no había una sola línea que lo delatara (ver CLAUDE.md, *Recepción en vivo*).
+//
+// Al abrir, WhatsApp entrega los pendientes y cierra con `<ib><offline/>`, que
+// Baileys convierte en `receivedPendingNotifications: true`. En un socket sano
+// llega en segundos. Si no llega, WhatsApp sigue reteniendo lo que entra en vivo.
+//
+// Sólo avisa en el log, a propósito: si la causa persiste, cada socket nuevo nace
+// sordo y un reinicio automático entraría en bucle.
+
+/** Plazo para que un socket abierto termine de recibir sus pendientes. */
+export const CATCH_UP_DEADLINE_MS = 2 * 60_000;
+
+/**
+ * Se llama al llegar `open`. Si a los 2 min el socket sigue abierto y sin sus
+ * pendientes, lo avisa una vez. `generation` se compara igual que en el deadline
+ * de arranque: si ya lo reemplazó otro socket, este vigilante no opina.
+ */
+export function armCatchUpWatch(sessionKey: string, session: SessionData, generation: number): void {
+  if (session.catchUpTimer) clearTimeout(session.catchUpTimer);
+  session.catchUpTimer = undefined;
+  if (session.catchUpDone) return; // llegó antes que el `open`
+
+  session.catchUpTimer = setTimeout(() => {
+    const current = requireDeps().sessions.get(sessionKey);
+    if (!current || current.generation !== generation) return;
+    current.catchUpTimer = undefined;
+    if (!current.isReady || current.catchUpDone) return;
+    current.catchUpWarned = true;
+    console.warn(
+      `⚠️ [Supervisor] ${sessionKey} (${current.sessionId ?? 'sin doc'}) lleva ${CATCH_UP_DEADLINE_MS / 60_000} min ` +
+      `abierta sin terminar de recibir pendientes: WhatsApp está reteniendo los mensajes en vivo.`
+    );
+  }, CATCH_UP_DEADLINE_MS);
+}
+
+/** WhatsApp entregó los pendientes del socket (`receivedPendingNotifications: true`). */
+export function noteCatchUpDone(sessionKey: string, session: SessionData): void {
+  if (session.catchUpTimer) clearTimeout(session.catchUpTimer);
+  session.catchUpTimer = undefined;
+  session.catchUpDone = true;
+  if (session.catchUpWarned) {
+    session.catchUpWarned = false;
+    const minutos = session.lastConnectedAt
+      ? ` ${Math.round((Date.now() - session.lastConnectedAt) / 60_000)} min después de abrir`
+      : '';
+    console.log(`✅ [Supervisor] ${sessionKey} terminó de recibir sus pendientes${minutos}: vuelve a recibir en vivo.`);
+  }
 }
 
 // ---------------------------------------------------------------------------
