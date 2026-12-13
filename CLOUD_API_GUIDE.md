@@ -67,6 +67,8 @@ En desarrollo los datos van a `accounts_dev` y el backend corre en tu Mac. Meta 
 - El botón **"Probar"** del webhook en el panel manda un `phone_number_id` ficticio. En el log verás `No hay sesión conectada para phone_number_id=…`: eso confirma que el webhook llega.
 - El **token temporal vence a las 24 h**. Pega uno nuevo en ⚙️ → *Actualizar credenciales* (el App Secret puede quedar vacío y se conserva).
 - Un miembro **restringido** que conecta un número no lo ve en "Mis Cuentas" (pendiente conocido). Prueba con el owner.
+- **No se puede editar ni eliminar para todos** un mensaje enviado: Meta no lo permite en la API oficial. El menú del mensaje lo dice.
+- Si el cliente **edita** un mensaje, Meta no dice cuál ni el texto nuevo: en el chat aparece una línea "El cliente editó…" (cita el mensaje si sólo pudo ser uno) y el chat vuelve a Pendientes. Si lo **borra**, no llega nada. Con el número de prueba, confirma en el log que llega el `[CustomerEdit]`; si no, sólo se ve con un número real.
 
 ---
 

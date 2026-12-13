@@ -320,6 +320,193 @@ describe('cloudApiService', () => {
   });
 });
 
+describe('ediciones y borrados del cliente', () => {
+  const CLIENT = '5215599887766';
+
+  function messagesWebhook(messages: any[]) {
+    return {
+      object: 'whatsapp_business_account',
+      entry: [
+        {
+          changes: [
+            {
+              field: 'messages',
+              value: {
+                messaging_product: 'whatsapp',
+                metadata: { display_phone_number: '15551234567', phone_number_id: 'phone_id_999' },
+                messages,
+              },
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  function setup() {
+    const sessions = new Map<string, SessionData>();
+    sessions.set('acc1_15551234567', makeCloudSession('acc1', '15551234567', 'phone_id_999'));
+    const upserts: any[] = [];
+    const unknownEdits: any[] = [];
+    initCloudApiService({
+      db: makeFakeDb(),
+      sessions,
+      onUpsertedMessage: async (_sKey, _accId, _sock, rawMsg) => {
+        upserts.push(rawMsg);
+      },
+      loadAllSessionConfigs: async () => {},
+      onCustomerEditUnknown: async (event) => {
+        unknownEdits.push(event);
+      },
+    });
+    return { upserts, unknownEdits };
+  }
+
+  it('Coexistencia: una edición de texto llega como la edición de Baileys sobre el mensaje original', async () => {
+    const { upserts, unknownEdits } = setup();
+    await handleMetaWebhookPayload(
+      messagesWebhook([
+        {
+          from: CLIENT,
+          id: 'wamid.edit_texto',
+          timestamp: '1749854575',
+          type: 'edit',
+          edit: {
+            original_message_id: 'wamid.original_1',
+            message: { context: { id: 'M0' }, type: 'text', text: { body: 'Mejor el jueves' } },
+          },
+        },
+      ]),
+    );
+
+    assert.equal(upserts.length, 1);
+    assert.equal(unknownEdits.length, 0);
+    const protocol = upserts[0].message.protocolMessage;
+    assert.equal(protocol.type, 14);
+    assert.equal(protocol.key.id, 'wamid.original_1');
+    assert.equal(protocol.editedMessage.conversation, 'Mejor el jueves');
+    assert.equal(upserts[0].key.fromMe, false);
+    assert.equal(upserts[0].key.remoteJid, `${CLIENT}@s.whatsapp.net`);
+  });
+
+  it('Coexistencia: el pie de una foto editado (ejemplo de Meta) llega como caption', async () => {
+    const { upserts } = setup();
+    await handleMetaWebhookPayload(
+      messagesWebhook([
+        {
+          from: CLIENT,
+          id: 'wamid.edit_foto',
+          timestamp: '1749854575',
+          type: 'edit',
+          edit: {
+            original_message_id: 'wamid.original_foto',
+            message: {
+              context: { id: 'M0' },
+              type: 'image',
+              image: { caption: 'Así quedó', mime_type: 'image/jpeg', sha256: 'x', id: '123', url: 'https://x' },
+            },
+          },
+        },
+      ]),
+    );
+
+    assert.equal(upserts.length, 1);
+    assert.equal(upserts[0].message.protocolMessage.key.id, 'wamid.original_foto');
+    assert.equal(upserts[0].message.protocolMessage.editedMessage.imageMessage.caption, 'Así quedó');
+  });
+
+  it('Coexistencia: un borrado del cliente llega como revoke de "them" (se conserva como evidencia)', async () => {
+    const { upserts } = setup();
+    await handleMetaWebhookPayload(
+      messagesWebhook([
+        {
+          from: CLIENT,
+          id: 'wamid.revoke_1',
+          timestamp: '1749854575',
+          type: 'revoke',
+          revoke: { original_message_id: 'wamid.original_2' },
+        },
+      ]),
+    );
+
+    assert.equal(upserts.length, 1);
+    assert.equal(upserts[0].message.protocolMessage.type, 0);
+    assert.equal(upserts[0].message.protocolMessage.key.id, 'wamid.original_2');
+    assert.equal(upserts[0].key.fromMe, false);
+  });
+
+  it('una edición sin mensaje original o sin texto no se aplica', async () => {
+    const { upserts } = setup();
+    await handleMetaWebhookPayload(
+      messagesWebhook([
+        { from: CLIENT, id: 'wamid.e1', timestamp: '1749854575', type: 'edit', edit: { message: { type: 'text', text: { body: 'x' } } } },
+        {
+          from: CLIENT,
+          id: 'wamid.e2',
+          timestamp: '1749854575',
+          type: 'edit',
+          edit: { original_message_id: 'wamid.o', message: { type: 'image', image: { id: '1' } } },
+        },
+      ]),
+    );
+    assert.equal(upserts.length, 0);
+  });
+
+  it('número normal: la edición llega como "unsupported" y se anota en el chat, nunca como mensaje', async () => {
+    const { upserts, unknownEdits } = setup();
+    await handleMetaWebhookPayload(
+      messagesWebhook([
+        {
+          from: CLIENT,
+          id: 'wamid.unsupported_edit',
+          timestamp: '1750090702',
+          errors: [
+            {
+              code: 131051,
+              title: 'Message type unknown',
+              message: 'Message type unknown',
+              error_data: { details: 'Message type is currently not supported.' },
+            },
+          ],
+          type: 'unsupported',
+          unsupported: { type: 'edit' },
+        },
+      ]),
+    );
+
+    assert.equal(upserts.length, 0);
+    assert.deepEqual(unknownEdits, [
+      {
+        sessionKey: 'acc1_15551234567',
+        accountId: 'acc1',
+        sessionId: '15551234567',
+        chatPhone: CLIENT,
+        editId: 'wamid.unsupported_edit',
+        editedAtMs: 1750090702000,
+      },
+    ]);
+  });
+
+  it('otros "unsupported" y tipos desconocidos no se guardan ni se toman por ediciones', async () => {
+    const { upserts, unknownEdits } = setup();
+    await handleMetaWebhookPayload(
+      messagesWebhook([
+        {
+          from: CLIENT,
+          id: 'wamid.poll',
+          timestamp: '1750090702',
+          errors: [{ code: 131051 }],
+          type: 'unsupported',
+          unsupported: { type: 'poll_creation' },
+        },
+        { from: CLIENT, id: 'wamid.system', timestamp: '1750090702', type: 'system', system: { body: 'x' } },
+      ]),
+    );
+    assert.equal(upserts.length, 0);
+    assert.equal(unknownEdits.length, 0);
+  });
+});
+
 describe('firma del webhook de Meta', () => {
   const secret = 'clave-secreta-de-la-app';
   const body = Buffer.from(JSON.stringify(webhookFor('phone_id_999')));

@@ -674,10 +674,12 @@ export async function saveMessageToFirestore(
     //   0  = REVOKE         (eliminar para todos)
     //   14 = MESSAGE_EDIT   (editar mensaje)
     //
-    // Política WhatHero: ambos casos se mergean en el doc target; NO
-    // borramos el mensaje original. Para revokes preservamos el texto como
-    // evidencia (el operador decide manualmente si purgar). Para edits
-    // sobreescribimos el texto y marcamos `edited: true`.
+    // Política WhatHero: ambos casos se aplican sobre el doc target, sólo si
+    // existe (nunca lo crean); NO borramos el mensaje original del cliente.
+    // Para revokes preservamos el texto como evidencia (el operador decide
+    // manualmente si purgar). Para edits sobreescribimos el texto y marcamos
+    // `edited: true`. Las sesiones Cloud API en Coexistencia llegan aquí con
+    // el mismo protocolMessage (ver cloudApiService.ts).
     //
     // Cualquier OTRO tipo de protocolMessage (3 = EPHEMERAL_SETTING, 4 = sync,
     // 6 = key-share, etc.) es metadata de configuración del chat, NO conversación.
@@ -726,15 +728,27 @@ export async function saveMessageToFirestore(
           return;
         }
 
-        await targetMessageRef.set({
-          text: newText,
-          edited: true,
-          editedAt: admin.firestore.Timestamp.fromDate(new Date(protocolTs)),
-        }, { merge: true });
+        // `update`, nunca `set(merge)`: si el original no está guardado (llegó
+        // antes de vincular, o el webhook de Cloud llegó desordenado), un merge
+        // dejaba un doc parcial sin timestamp y una entrada huérfana en el
+        // buscador. Misma regla que los acuses: una edición no crea mensajes.
+        try {
+          await targetMessageRef.update({
+            text: newText,
+            edited: true,
+            editedAt: admin.firestore.Timestamp.fromDate(new Date(protocolTs)),
+          });
+        } catch (err) {
+          if ((err as any)?.code !== 5) throw err; // 5 = NOT_FOUND
+          console.warn(`[Edit] ${actor} editó ${targetMessageId} en chat ${phoneNumber}, pero ese mensaje no está guardado: no se crea`);
+          return;
+        }
 
-        // Reindexar el texto editado. El doc de message_index ya existe (creado
-        // al guardar el original) con su timestamp correcto, así que solo
-        // refrescamos text + searchTokens vía merge. Fire-and-forget.
+        // Reindexar el texto editado. La entrada de message_index nació al
+        // guardar el original, con su timestamp: sólo se refrescan text y
+        // searchTokens. `update`: un original anterior al índice no tiene
+        // entrada, y crearla a medias dejaría una sin timestamp ni chat.
+        // Fire-and-forget.
         getDb()
           .collection(ACCOUNTS_COLLECTION)
           .doc(accountId)
@@ -742,11 +756,13 @@ export async function saveMessageToFirestore(
           .doc(sessionId)
           .collection('message_index')
           .doc(targetMessageId)
-          .set({
+          .update({
             text: newText.substring(0, MESSAGE_INDEX_TEXT_MAX),
             searchTokens: buildSearchTokens(newText),
-          }, { merge: true })
-          .catch((e) => console.warn(`[MessageIndex] reindex edit ${targetMessageId}:`, e));
+          })
+          .catch((e) => {
+            if (e?.code !== 5) console.warn(`[MessageIndex] reindex edit ${targetMessageId}:`, e);
+          });
 
         // Si el mensaje editado era el ÚLTIMO del chat, refrescar el preview de
         // la lista (WhatsApp real también lo hace). El timestamp NO se toca:
@@ -766,7 +782,7 @@ export async function saveMessageToFirestore(
             }
           }
         } catch (previewErr) {
-          // El merge del mensaje ya quedó: un preview desactualizado no
+          // La edición del mensaje ya quedó: un preview desactualizado no
           // justifica romper el flujo del edit.
           console.warn(`[Edit] No se pudo refrescar el preview del chat ${phoneNumber}:`, previewErr);
         }
@@ -788,10 +804,17 @@ export async function saveMessageToFirestore(
           .catch(() => { /* ya logueado en el helper */ });
         console.log(`[Revoke] me eliminó ${targetMessageId} en chat ${phoneNumber} → hard-delete`);
       } else {
-        await targetMessageRef.set({
-          revoked: true,
-          revokedAt: admin.firestore.Timestamp.fromDate(new Date(protocolTs)),
-        }, { merge: true });
+        // `update`: un borrado de algo que no tenemos no crea un doc vacío.
+        try {
+          await targetMessageRef.update({
+            revoked: true,
+            revokedAt: admin.firestore.Timestamp.fromDate(new Date(protocolTs)),
+          });
+        } catch (err) {
+          if ((err as any)?.code !== 5) throw err; // 5 = NOT_FOUND
+          console.warn(`[Revoke] them eliminó ${targetMessageId} en chat ${phoneNumber}, pero ese mensaje no está guardado: no se crea`);
+          return;
+        }
         console.log(`[Revoke] them eliminó ${targetMessageId} en chat ${phoneNumber} (preservado como evidencia)`);
       }
       return;

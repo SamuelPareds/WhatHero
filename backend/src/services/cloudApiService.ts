@@ -1,5 +1,6 @@
 import * as admin from 'firebase-admin';
 import { createHmac, randomUUID, timingSafeEqual } from 'crypto';
+import { proto } from '@whiskeysockets/baileys';
 import { ACCOUNTS_COLLECTION, IS_PRODUCTION } from '../config/env';
 import { SenderInfo, SessionData } from '../types';
 import { extractPhoneNumber, waNumberCandidates } from '../utils/phone';
@@ -73,6 +74,35 @@ export interface CloudApiDeps {
   // Acuse de un envío del API pública (trae nuestro `biz_opaque_callback_data`).
   // Ver apiSends.ts.
   onApiSendStatus?: (event: ApiSendStatusEvent) => Promise<void>;
+  // El cliente editó un mensaje y Meta no dice cuál ni qué cambió (número que
+  // no está en Coexistencia). Ver customerEditService.ts.
+  onCustomerEditUnknown?: (event: CustomerEditUnknownEvent) => Promise<void>;
+}
+
+export interface CustomerEditUnknownEvent {
+  sessionKey: string;
+  accountId: string;
+  sessionId: string;
+  chatPhone: string;
+  // wamid del aviso de edición (no el del mensaje editado, que Meta no manda).
+  editId: string;
+  editedAtMs: number;
+}
+
+// Contenido nuevo de una edición de Coexistencia (`edit.message`), en la forma
+// de Baileys que lee el merge de `saveMessageToFirestore`. Sólo se edita el
+// texto o el pie de una foto, video o documento.
+function editedContentFromMeta(edited: any): Record<string, any> | null {
+  const type = edited?.type;
+  if (type === 'text') {
+    const body = edited.text?.body;
+    return body ? { conversation: String(body) } : null;
+  }
+  if (type === 'image' || type === 'video' || type === 'document') {
+    const caption = edited[type]?.caption;
+    return caption ? { [`${type}Message`]: { caption: String(caption) } } : null;
+  }
+  return null;
 }
 
 export interface ApiSendStatusEvent {
@@ -1990,6 +2020,74 @@ export async function handleMetaWebhookPayload(body: any, auth?: MetaWebhookAuth
               conversation: `👤 Contacto: ${cName}${cPhone ? ` (${cPhone})` : ''}`,
             },
           };
+        } else if (msgType === 'edit') {
+          // Coexistencia: Meta sí dice qué mensaje cambió y cómo. Se arma la
+          // edición de Baileys (protocolMessage 14) y entra por el mismo merge
+          // que QR: "(editado)", buscador y preview. No toca IA ni pendientes.
+          const targetId = msg.edit?.original_message_id;
+          const editedMessage = editedContentFromMeta(msg.edit?.message);
+          if (targetId && editedMessage) {
+            syntheticMessage = {
+              key: { remoteJid, fromMe: false, id: wamid },
+              messageTimestamp: msgTsSeconds,
+              message: {
+                protocolMessage: {
+                  type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+                  key: { remoteJid, fromMe: false, id: targetId },
+                  editedMessage,
+                },
+              },
+            };
+          } else {
+            console.warn(
+              `[CloudAPI Webhook] Edición ${wamid} en chat ${canonicalPhone} sin mensaje original o sin texto: no se aplica`,
+            );
+          }
+        } else if (msgType === 'revoke') {
+          // Coexistencia: el cliente borró un mensaje. Como en QR, se conserva
+          // como evidencia (protocolMessage 0 de "them").
+          const targetId = msg.revoke?.original_message_id;
+          if (targetId) {
+            syntheticMessage = {
+              key: { remoteJid, fromMe: false, id: wamid },
+              messageTimestamp: msgTsSeconds,
+              message: {
+                protocolMessage: {
+                  type: proto.Message.ProtocolMessage.Type.REVOKE,
+                  key: { remoteJid, fromMe: false, id: targetId },
+                },
+              },
+            };
+          } else {
+            console.warn(`[CloudAPI Webhook] Borrado ${wamid} en chat ${canonicalPhone} sin mensaje original: no se aplica`);
+          }
+        } else if (msgType === 'unsupported') {
+          const subtype = String(msg.unsupported?.type || '');
+          if (subtype === 'edit') {
+            // Número normal: Meta avisa que hubo una edición, pero no de qué
+            // mensaje ni el texto nuevo. Se anota en el chat (no en messages/).
+            await requireDeps()
+              .onCustomerEditUnknown?.({
+                sessionKey,
+                accountId,
+                sessionId,
+                chatPhone: canonicalPhone,
+                editId: wamid,
+                editedAtMs: msgTsSeconds * 1000,
+              })
+              .catch((err) =>
+                console.error(`[CloudAPI Webhook] No se pudo anotar la edición ${wamid} en chat ${canonicalPhone}:`, err),
+              );
+          } else {
+            const code = Array.isArray(msg.errors) ? msg.errors[0]?.code : undefined;
+            console.warn(
+              `[CloudAPI Webhook] El cliente ${canonicalPhone} mandó algo que la API oficial no muestra ` +
+                `(${subtype || 'sin tipo'}${code ? `, Meta #${code}` : ''}, ${wamid}): no se guardó`,
+            );
+          }
+        } else {
+          // Antes se descartaba sin rastro. Con este log se decide qué más mostrar.
+          console.warn(`[CloudAPI Webhook] Tipo "${msgType}" sin manejar (${wamid}) en chat ${canonicalPhone}: no se guardó`);
         }
 
         if (syntheticMessage) {

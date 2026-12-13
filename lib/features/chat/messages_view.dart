@@ -24,6 +24,7 @@ import 'package:crm_whatsapp/features/settings.dart';
 import 'package:crm_whatsapp/features/followups/followup_api.dart';
 import 'package:crm_whatsapp/features/followups/followup_models.dart';
 import 'package:crm_whatsapp/features/followups/followup_message.dart';
+import 'customer_edits.dart';
 import 'internal_timeline.dart';
 import 'jump_to_message.dart';
 import 'number_change_divider.dart';
@@ -86,6 +87,11 @@ class MessagesView extends StatefulWidget {
   final String? sessionPhone;
   final List<NumberChange> numberHistory;
 
+  // Ediciones del cliente que la API oficial no muestra (`customer_edits` del
+  // doc del chat). Se dibujan como una línea por tiempo, igual que el cambio de
+  // número (ver customer_edits.dart).
+  final List<CustomerEdit> customerEdits;
+
   const MessagesView({
     required this.phoneNumber,
     required this.sessionId,
@@ -101,6 +107,7 @@ class MessagesView extends StatefulWidget {
     this.onJumpConsumed,
     this.sessionPhone,
     this.numberHistory = const [],
+    this.customerEdits = const [],
     super.key,
   });
 
@@ -2288,6 +2295,16 @@ class _MessagesViewState extends State<MessagesView> {
                       ? null
                       : numberChangeBetween(_entryTime(older), entryDate, widget.numberHistory);
                   final footer = showNewNumberFooter && entryIndex == 0;
+                  // Ediciones del cliente que la API oficial no muestra: entre
+                  // este elemento y el anterior, y las posteriores al más nuevo
+                  // debajo de él. En el borde de lo cargado aparecen al cargar
+                  // la página siguiente, como el cambio de número.
+                  final editsBefore = older == null || widget.customerEdits.isEmpty
+                      ? const <CustomerEdit>[]
+                      : customerEditsBetween(_entryTime(older), entryDate, widget.customerEdits);
+                  final editsAfter = entryIndex == 0 && widget.customerEdits.isNotEmpty
+                      ? customerEditsAfter(entryDate, widget.customerEdits)
+                      : const <CustomerEdit>[];
 
                   final Widget content = entry is InternalMessage
                       ? InternalMessageCard(
@@ -2311,20 +2328,28 @@ class _MessagesViewState extends State<MessagesView> {
                   // Las marcas de cambio de número viajan en el mismo Column
                   // que el separador de día: no agregan elementos a la lista,
                   // así que los índices que usa el salto no se mueven.
-                  final Widget item = showSeparator || numberChange != null || footer
+                  final Widget item = showSeparator ||
+                          numberChange != null ||
+                          footer ||
+                          editsBefore.isNotEmpty ||
+                          editsAfter.isNotEmpty
                       ? Column(
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             if (showSeparator)
                               DaySeparator(day: entryDate, tracker: _dayItems),
                             if (numberChange != null)
-                              _NumberChangeMark(
+                              _TimelineMark(
                                 icon: Icons.swap_horiz,
                                 label: 'Cambio de número · antes ${displayPhone(numberChange.phone)}',
                               ),
+                            for (final edit in editsBefore)
+                              _TimelineMark(icon: Icons.edit_outlined, label: customerEditLabel(edit)),
                             content,
+                            for (final edit in editsAfter)
+                              _TimelineMark(icon: Icons.edit_outlined, label: customerEditLabel(edit)),
                             if (footer)
-                              _NumberChangeMark(
+                              _TimelineMark(
                                 icon: Icons.info_outline,
                                 label: 'Lo que envíes ahora sale de '
                                     '${displayPhone(widget.sessionPhone ?? widget.sessionId)}',
@@ -2824,13 +2849,14 @@ class _MessagesViewState extends State<MessagesView> {
   }
 }
 
-// Marca de cambio de número dentro de la conversación: la línea donde termina
-// el historial del número anterior, o el aviso al pie de que lo que se envíe
-// ahora sale del número nuevo.
-class _NumberChangeMark extends StatelessWidget {
+// Marca dentro de la conversación que no es un mensaje: la línea donde termina
+// el historial del número anterior, el aviso al pie de que lo que se envíe
+// ahora sale del número nuevo, o una edición del cliente que la API oficial no
+// muestra. Va por tiempo y no agrega elementos a la lista.
+class _TimelineMark extends StatelessWidget {
   final IconData icon;
   final String label;
-  const _NumberChangeMark({required this.icon, required this.label});
+  const _TimelineMark({required this.icon, required this.label});
 
   @override
   Widget build(BuildContext context) {

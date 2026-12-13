@@ -23,6 +23,7 @@ import { isWithinActiveHours, generateAIResponse, normalizeHistory, processMessa
 import { AiBuffers } from './src/services/aiBuffer';
 import { BaileysReceipts, parseBaileysReceipt, lookupOutgoingChat, logBadAck } from './src/services/baileysReceipts';
 import { applyDeliveryStatuses } from './src/services/deliveryStatusService';
+import { recordUnseenCustomerEdit } from './src/services/customerEditService';
 import { sendDedupe, sendDedupeKey, validTempId } from './src/services/sendDedupe';
 import { trackUnreadMessage, markChatAsReadIfEnabled, forgetChatUnread } from './src/services/readReceiptService';
 import {
@@ -3956,6 +3957,17 @@ initCloudApiService({
     }
   },
   onApiSendStatus: applyApiSendStatus,
+  // El cliente editó un mensaje y la API oficial no muestra el cambio. La IA
+  // tampoco lo ve: si estaba por contestar, cede. Si contestara, su respuesta
+  // limpiaría la marca de Pendiente (resetUnrespondedCount) y la edición
+  // pasaría desapercibida. Una edición vieja (webhook reintentado) no corta el
+  // ciclo de una conversación que ya siguió.
+  onCustomerEditUnknown: async ({ sessionKey, accountId, sessionId, chatPhone, editId, editedAtMs }) => {
+    if (Date.now() - editedAtMs < AI_FRESH_WINDOW_MS) {
+      aiBuffers.yieldToHuman({ accountId, sessionKey, contactPhone: chatPhone }, 'el cliente editó un mensaje');
+    }
+    await recordUnseenCustomerEdit(db, { accountId, sessionId, chatId: chatPhone, editId, editedAtMs });
+  },
 });
 
 const PORT = parseInt(process.env.PORT || '3000', 10);

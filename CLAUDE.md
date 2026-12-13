@@ -1153,10 +1153,31 @@ Al arrancar se cargan en memoria todas las sesiones Cloud API (`listDocuments`, 
 - **No recrea las que ya están en memoria** (perderían `contactNames`, `pendingSenders`, `aiConfig`). El `status` lo escribe `writeSessionStatus`, como a todas.
 - **Un `phone_number_id` desconocido recarga a lo sumo una vez cada 5 min.** Antes cada webhook desconocido releía todas las cuentas. Pasa todo el tiempo: el número de prueba conectado en dev con el webhook de Meta apuntando a Railway.
 
+### Ediciones y borrados: lo que Meta deja y lo que no
+En QR se edita y se borra para todos lo enviado, y se ve lo que el cliente edita o borra. En Cloud API no se puede igualar del todo, y no es nuestro: es lo que Meta expone (revisado el 12-dic-2026).
+
+| | Número normal (todos los de hoy) | Coexistencia (app Business + Cloud API) |
+|---|---|---|
+| Editar o borrar para todos lo enviado | No existe en la API | Tampoco |
+| El cliente edita | `unsupported` con `unsupported.type: 'edit'` (#131051), **sin id del original y sin el texto nuevo** | `type: 'edit'` con `edit.original_message_id` y el contenido |
+| El cliente borra | No llega nada | `type: 'revoke'` con `revoke.original_message_id` |
+
+Hasta el 12-dic-2026 el webhook no tenía rama para ninguno de los tres y los descartaba **sin un log**: si el cliente cambiaba "martes" por "jueves" en su cita, el operador seguía viendo "martes".
+
+- **Lo enviado:** el menú del mensaje dice "La API oficial de WhatsApp no lo permite" en vez de esconder Editar y Eliminar para todos (`message_bubble.dart`, test en `test/message_options_cloud_api_test.dart`). El backend responde 409 a una app vieja que lo intente.
+- **Número normal: la edición se anota en el chat, no en `messages/`** (`customerEditService.ts`; reglas en `customerEdits.ts`, tests en `customerEdits.test.ts`). Va en `customer_edits: [{id, at, messageId?, preview?, from?, to?}]` (las 20 más nuevas). Un doc en `messages/` lo leerían la IA, los pendientes, la lista, el buscador y la ventana de 24 h como palabras del cliente. La app lo pinta como una línea por tiempo, igual que el cambio de número (`customer_edits.dart`, tests en `test/customer_edits_test.dart`).
+- **Cuál editó se deduce; Meta no lo dice.** Sólo se edita en los 15 min siguientes, y sólo texto o el pie de una foto, video o documento. Con un solo candidato en esa ventana, la línea lo cita y aclara que se ve el texto original. Con varios, da el rango de horas; sin ninguno, "editó un mensaje". El minuto de margen sólo puede volver "rango" la respuesta, nunca nombrar el mensaje equivocado.
+- **El chat vuelve a Pendientes** (`marked_pending`), sin push. Lo limpian responder y "Listo". **La IA cede si la edición es fresca:** no ve el cambio, y su respuesta limpiaría la marca (`resetUnrespondedCount`) y la edición pasaría desapercibida.
+- **No toca `lastIncomingTimestamp`.** No sabemos si una edición abre la ventana de 24 h; darla por abierta haría fallar el envío con #131047.
+- **Nunca crea el chat** (transacción con `update`). Una edición repetida (Meta reintenta, y tras un reinicio el dedupe en memoria ya no la recuerda) no se anota dos veces: el `id` es el wamid del aviso.
+- **Coexistencia:** `edit` y `revoke` se convierten en el `protocolMessage` 14 / 0 de Baileys y entran por el mismo merge que QR: "(editado)", buscador y preview, y el borrado como evidencia. No hay número así para probarlo: lo fijan tests con los ejemplos de Meta (`cloudApiService.test.ts`). Probarlo de punta a punta con el primero que entre por Embedded Signup.
+- **Una edición o un borrado del cliente nunca crean el mensaje** (QR y Cloud, `firestoreService.ts`). Es `update`, y si el original no está guardado sólo queda el log `[Edit]` / `[Revoke] … no está guardado`. Con `set(merge)` quedaban docs parciales sin timestamp y entradas huérfanas en el buscador. Misma regla que los acuses.
+- **Nada se descarta sin rastro:** un `unsupported` que no es edición y un tipo sin manejar (`system`, `order`…) dejan un `console.warn` con el tipo. Con esos logs se decide qué más mostrar.
+
 ### Pendiente: un miembro restringido crea sesiones que no puede ver
 21-oct-2026: un miembro con sesiones específicas agregó un número por Cloud API, el backend respondió OK y el número no apareció en su "Mis Cuentas". Una sesión nueva nace sin `allowedUids` y sin grant en `members/{uid}.access.sessions`, así que `visibleSessionsQuery` no se la devuelve. **Con QR pasa lo mismo desde antes.** Falta decidir quién puede agregar números: sólo owner y acceso total, o que quien lo agrega reciba acceso. Mientras tanto, si alguien dice "lo conecté y no aparece", lo primero es preguntar con qué usuario entró.
 
-**Fase 2 (no está hecho):** una app de WhatHero con Embedded Signup (Tech Provider), pasar una sesión QR a Cloud API conservando el historial (`qr_session_exists`), mandar `appsecret_proof` en todas las llamadas a Graph (hoy sólo en el alta: un cliente con "Exigir clave secreta de la app" activado no podría enviar), chequeo de acceso por sesión en `/send-message` (`/send-template` ya lo tiene) y un `logout` en el adaptador (hoy, al eliminar una sesión Cloud API, la app pide cerrar WhatHero en *Dispositivos vinculados*, que no aplica).
+**Fase 2 (no está hecho):** una app de WhatHero con Embedded Signup (Tech Provider), pasar una sesión QR a Cloud API conservando el historial (`qr_session_exists`), mandar `appsecret_proof` en todas las llamadas a Graph (hoy sólo en el alta: un cliente con "Exigir clave secreta de la app" activado no podría enviar), chequeo de acceso por sesión en `/send-message` (`/send-template` ya lo tiene) un `logout` en el adaptador (hoy, al eliminar una sesión Cloud API, la app pide cerrar WhatHero en *Dispositivos vinculados*, que no aplica), mostrar otros `unsupported` del cliente (encuestas, invitaciones…) cuando el log diga cuáles llegan de verdad, y las ediciones que el negocio hace desde la app Business en Coexistencia (`smb_message_echoes`).
 
 ---
 

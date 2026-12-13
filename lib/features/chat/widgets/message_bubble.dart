@@ -1022,6 +1022,11 @@ class _MessageBubbleState extends State<MessageBubble> {
     // Borrar para todos sólo lo propio de la cuenta que hoy manda (y sólo Baileys).
     final canDeleteForEveryone =
         widget.fromMe && !widget.fromPreviousNumber && !widget.isCloudApi;
+    // En Cloud API no existen: Meta no tiene cómo editar ni borrar para todos
+    // lo ya enviado. Se dice en vez de esconderlo, o quien viene de QR cree
+    // que es una falla de WhatHero.
+    final explainCloudApiLimits =
+        widget.fromMe && !widget.fromPreviousNumber && widget.isCloudApi;
     // Foto o video ya subidos a Storage: se los puede llevar.
     final canTransfer = canTransferMedia(
       mediaType: widget.mediaType,
@@ -1135,6 +1140,19 @@ class _MessageBubbleState extends State<MessageBubble> {
                   Navigator.pop(context);
                   setState(() => _isEditing = true);
                 },
+              ),
+            if (explainCloudApiLimits)
+              ListTile(
+                enabled: false,
+                leading: Icon(Icons.edit_off, size: 20, color: lightText.withValues(alpha: 0.5)),
+                title: Text(
+                  'Editar y eliminar para todos',
+                  style: TextStyle(color: lightText.withValues(alpha: 0.6)),
+                ),
+                subtitle: Text(
+                  'La API oficial de WhatsApp no lo permite',
+                  style: TextStyle(color: lightText.withValues(alpha: 0.5), fontSize: 11),
+                ),
               ),
             if (canDeleteForEveryone)
               ListTile(

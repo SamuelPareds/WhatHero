@@ -36,6 +36,7 @@ import 'package:crm_whatsapp/features/accounts/session_switch.dart';
 import 'package:crm_whatsapp/features/accounts/widgets/pending_chats_badge.dart';
 import 'package:crm_whatsapp/features/followups/followup_campaigns_screen.dart';
 import 'chat_filter.dart';
+import 'customer_edits.dart';
 import 'messages_view.dart';
 import 'number_change_divider.dart';
 import 'widgets/delivery_tick.dart';
@@ -2244,6 +2245,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                       isCloudApi: sessionData?['provider'] == 'cloud_api',
                       sessionPhone: sessionPhone(sessionData, widget.sessionId!),
                       numberHistory: parseNumberHistory(sessionData?['number_history']),
+                      customerEdits: parseCustomerEdits(chatData?['customer_edits']),
                       jumpToMessageId: _jumpToMessageId,
                       jumpToTimestamp: _jumpToTimestamp,
                       onJumpConsumed: () {
