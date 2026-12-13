@@ -97,12 +97,15 @@ export interface SessionData {
   // Último status que escribimos en Firestore. Memo para que el barrido
   // periódico no pague un read por sesión sólo para comparar.
   lastWrittenStatus?: SessionStatus;
-  // Cache en memoria de nombres de agenda (phoneNumber -> name).
-  // Se llena con contacts.upsert/contacts.update sin tocar Firestore.
-  // Se persiste a un chat doc solo cuando hay un mensaje real para ese contacto
-  // o durante la reconciliación post-connect.
+  // QR: la agenda del teléfono (teléfono o LID -> nombre), cargada de
+  // `auth_info/{sessionKey}/contacts.json` y al día con contacts.upsert/update.
+  // Leerla siempre con `lookupAgendaName` (contactBook.ts), nunca con `.get(id)`.
+  // Cloud API: caché de nombres de perfil (ver cloudApiService.ts).
   contactNames: Map<string, string>;
-  // Timer para debouncear la reconciliación de nombres tras contacts.upsert.
+  // QR: cuándo llegó la última agenda completa de WhatsApp. Sin él, al conectar
+  // se pide un snapshot (ver contactBookService.ts).
+  agendaSnapshotAt?: number;
+  // Timer para debouncear el barrido de nombres tras un cambio grande de agenda.
   reconcileTimer?: NodeJS.Timeout;
   // Intenciones de envío pendientes (messageId -> sender).
   // Cada entry point (humano API/socket, IA, keyword rules, recordatorios)

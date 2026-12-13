@@ -18,7 +18,7 @@ import cron from 'node-cron';
 import { SessionData, SessionRole, SenderInfo } from './src/types';
 import { extractPhoneNumber, storeLIDMapping, resolveLIDViaSock, isConversationalJid, waNumberCandidates } from './src/utils/phone';
 import { unwrapMessageContent } from './src/utils/message';
-import { initializeSession, saveMessageToFirestore, resolveChatIdForJid, getAIConfig, cacheContactName, applyContactUpdate, reconcileContactNames, consolidateLIDChat, incrementUnrespondedCount, resetUnrespondedCount, writeMediaIndexEntry, isIndexableMedia, writeMessageIndexEntry } from './src/services/firestoreService';
+import { initializeSession, saveMessageToFirestore, resolveChatIdForJid, getAIConfig, consolidateLIDChat, incrementUnrespondedCount, resetUnrespondedCount, writeMediaIndexEntry, isIndexableMedia, writeMessageIndexEntry } from './src/services/firestoreService';
 import { isWithinActiveHours, generateAIResponse, normalizeHistory, processMessageBuffer, emitAiState, getSessionTimezone, AiError, cancelAiCycle, isAiSentMessage, hasAiState, aiStateSnapshot, isAiCycleLive, startAiStateHeartbeat } from './src/services/aiService';
 import { AiBuffers } from './src/services/aiBuffer';
 import { BaileysReceipts, parseBaileysReceipt, lookupOutgoingChat, logBadAck } from './src/services/baileysReceipts';
@@ -113,6 +113,8 @@ import { resolveHumanSender, BOT_SENDER, invalidateHumanNameCache } from './src/
 import { initPresence, registerPresenceHandlers, revalidatePresenceAccess, isComposingIn } from './src/services/presenceService';
 import { forgetContactPhoto, initContactPhotos, noteChatViewed, notePhotoEvent, scheduleContactPhotoBackfill } from './src/services/contactPhotoService';
 import { isPhotoEventJid } from './src/services/contactPhotos';
+import { initContactBook, ingestAgendaContacts, loadAgenda, scheduleAgendaSnapshot } from './src/services/contactBookService';
+import { lookupAgendaName } from './src/services/contactBook';
 import { canAccessSession, invalidateMemberAccess } from './src/services/memberAccess';
 import { parseInternalMessageInput, parseInternalDeleteInput, listTeammates, createInternalMessage, deleteInternalMessage } from './src/services/internalMessages';
 import {
@@ -590,6 +592,9 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
   // watchdog nunca alcanza a ver una sesión sin socket y sin timers, que es
   // justo la firma que él interpreta como huérfana.
   const previous = sessions.get(sessionKey);
+  // La agenda del teléfono vive en disco junto a las llaves: sobrevive al
+  // reinicio. Una reconexión en el mismo proceso conserva la que ya tenía.
+  const agenda = previous ? undefined : loadAgenda(sessionKey);
 
   // Un rearranque REEMPLAZA al socket anterior: si quedaba uno vivo (o colgado)
   // se mata acá, y sus timers se desarman para que no disparen un tercer
@@ -621,8 +626,8 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
     socketStartedAt: Date.now(),
     lastConnectedAt: previous?.lastConnectedAt,
     lastWrittenStatus: previous?.lastWrittenStatus,
-    // Preservamos el cache de nombres si la sesión se está reconectando.
-    contactNames: previous?.contactNames ?? new Map<string, string>(),
+    contactNames: previous?.contactNames ?? agenda?.names ?? new Map<string, string>(),
+    agendaSnapshotAt: previous?.agendaSnapshotAt ?? agenda?.snapshotAt,
     // Mismo criterio para el Map de senders pendientes: si la sesión vuelve
     // tras un reconnect, los envíos en vuelo conservan su intención.
     pendingSenders: previous?.pendingSenders ?? new Map(),
@@ -658,32 +663,19 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
 
   sock.ev.on('creds.update', saveCreds);
 
-  // contacts.upsert llega masivamente al conectar (toda la agenda).
-  // Solo cacheamos en memoria — no escribimos Firestore por contacto.
-  // Tras 3s de silencio disparamos reconcileContactNames() que sólo escribe
-  // en los chats que ya existen.
+  // La agenda del teléfono: llega entera al vincular (o con nuestro snapshot) y
+  // después contacto por contacto, al guardarlo o renombrarlo en el teléfono.
+  // Se guarda en disco y se proyecta al `contactName` de los chats (ver
+  // contactBookService.ts). Las entradas sin nombre de agenda se ignoran.
   sock.ev.on('contacts.upsert', (contacts) => {
-    for (const contact of contacts) {
-      cacheContactName(contact, sessionKey, sessions);
-      // El buffer de eventos de Baileys funde un aviso de foto en el upsert.
-      notePhotoChange(contact);
-    }
-    const session = sessions.get(sessionKey);
-    if (!session) return;
-    if (session.reconcileTimer) clearTimeout(session.reconcileTimer);
-    session.reconcileTimer = setTimeout(() => {
-      reconcileContactNames(sessionKey, accountId, sessions)
-        .catch(err => console.error('[Reconcile] Error:', err));
-    }, 3000);
+    ingestAgendaContacts(sessionKey, contacts);
+    // El buffer de eventos de Baileys funde un aviso de foto en el upsert.
+    for (const contact of contacts) notePhotoChange(contact);
   });
 
-  // contacts.update son deltas (renombre en agenda, etc).
-  // Cacheamos + actualizamos el chat doc si ya existe (si no, queda en cache).
   sock.ev.on('contacts.update', (updates) => {
-    for (const update of updates) {
-      applyContactUpdate(update, sessionKey, accountId, sessions);
-      notePhotoChange(update);
-    }
+    ingestAgendaContacts(sessionKey, updates);
+    for (const update of updates) notePhotoChange(update);
   });
 
   // WhatsApp avisa que un contacto cambió (`imgUrl: 'changed'`) o quitó
@@ -799,6 +791,8 @@ async function startSession(sessionKey: string, accountId: string, linkIntent?: 
         // Fotos de perfil: retoma lo pendiente y, una vez por proceso, revisa
         // los chats más recientes (con un minuto de margen para el backlog).
         scheduleContactPhotoBackfill(current.accountId, bound.sessionId);
+        // Agenda: si esta vinculación nunca la recibió completa, se pide una vez.
+        scheduleAgendaSnapshot(sessionKey, generation);
 
         io.to(current.accountId).emit('ready', {
           phoneNumber: linked,
@@ -2068,9 +2062,9 @@ app.post('/resolve-contact', express.json(), verifyHttpAuth(), async (req, res) 
       }
     }
 
-    // Sin historial previo, el nombre de agenda que ya está cacheado en la
-    // sesión le da un encabezado decente al chat nuevo (cero reads extra).
-    if (!contactName) contactName = session.contactNames?.get(chatId) ?? null;
+    // Sin historial previo, el nombre de agenda le da un encabezado decente al
+    // chat nuevo (cero reads extra).
+    if (!contactName) contactName = lookupAgendaName(session.contactNames, chatId) ?? null;
 
     console.log(
       `[/resolve-contact] ${digits} → ${jid} (chatId=${chatId}, historial=${hasHistory})`,
@@ -3978,6 +3972,7 @@ httpServer.listen(PORT, async () => {
 
   initSessionSupervisor({ sessions, db, io, startSession });
   initContactPhotos({ sessions });
+  initContactBook({ sessions });
   initFollowupCampaigns({
     sessions,
     sendText: (session, chatId, text, sender, messageId) => sendTextAs(session, chatId, text, sender, messageId),

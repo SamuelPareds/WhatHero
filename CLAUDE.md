@@ -489,6 +489,29 @@ Tocar el número en *Info. del contacto* copia **`+525561642726`**: código de p
 
 ---
 
+## 📇 Nombres de agenda (sesiones QR)
+
+El chat muestra el nombre con que el operador guardó al cliente en la agenda del teléfono (`contactName`). Hasta el 13-dic-2026 eso fallaba "a veces": en una sesión de producción sólo 472 de 2 819 chats tenían nombre. **El nombre de perfil de WhatsApp (pushName) se ignora a propósito**, por decisión de producto.
+
+**WhatsApp manda la agenda completa una sola vez** (app state `critical_unblock_low`, un `contactAction` por contacto), y después sólo los cambios. Cuatro cosas la perdían:
+- **Vivía en RAM:** cada redeploy la borraba, y desde ahí todo chat nuevo de un contacto guardado antes nacía sin nombre.
+- **Al vincular a veces ni llegaba.** Si el historial no llega en 20 s, Baileys rc.9 pasa a Online sin la sincronización inicial del app state (*Timeout in AwaitingInitialSync*). La firma en `creds.json` es `accountSyncCounter: 0`, sin `processedHistoryMessages` y sin `app-state-sync-version-critical_unblock_low.json`. La agenda llegaba recién cuando alguien guardaba un contacto en el teléfono.
+- Cuando sí llegaba, el buffer de Baileys fundía la agenda de las conversaciones existentes dentro de `messaging-history.set`, que no escuchamos.
+- Un contacto que llegaba como `@lid` se guardaba bajo el LID, mientras su chat vive bajo el teléfono.
+
+- **La agenda se guarda en disco**, en `auth_info/{sessionKey}/contacts.json`, junto a las llaves. Es estado del dispositivo vinculado: sobrevive a los redeploys y muere con la vinculación (eliminar, retirar duplicados, cambiar de número). Cero Firestore. El guardado **nunca crea la carpeta**: una sesión retirada no puede resucitar su `auth_info`.
+- **Una vez por vinculación se pide el snapshot** (`captureFullAgenda`, 60 s después del primer `open`). Borra la versión local de `critical_unblock_low` y re-sincroniza, igual que Baileys ante un error de LTHash, y llega un `contacts.upsert` con todos los contactos. Así se recuperaron las sesiones vinculadas antes del cambio sin re-escanear. **Si el snapshot falla se restaura la versión anterior**, para no cortar los cambios sueltos, y se reintenta en el próximo arranque. `snapshotAt` en el archivo marca que ya se hizo. Al terminar, un barrido aplica los nombres.
+- **Cada entrada se guarda bajo su teléfono y su LID.** El teléfono sale del `pnJid`, del id o del store LID de Baileys (`getPNForLID`, local). **Nunca se alimenta el mapa LID global con el teléfono de la agenda:** si viniera en la otra forma (52 vs 521), los mensajes nuevos irían a otro chat.
+- **Se lee con `lookupAgendaName`, nunca con `contactNames.get(id)`.** Busca el id del chat, el LID del `remoteJid` y el número hermano 52/521. Lo usan el guardado de mensajes y `/resolve-contact`.
+- **Hasta 50 cambios** (guardar o renombrar en el teléfono) van con `update` directo a los chats posibles, sin leer la colección. **Más** (snapshot) van con un barrido de los chats (`select`), que escribe sólo lo distinto. Siempre `update`, nunca `set(merge)`: un chat borrado no renace. Antes cada contacto guardado leía la colección entera.
+- **Sólo el socket principal de una sesión QR.** La línea anterior no escribe nombres. Cloud API usa `contactNames` como caché de nombres de perfil (ver *☁️ Cloud API*).
+- **Lo que no se detecta:** borrar un contacto del teléfono. Baileys entrega la operación REMOVE igual que un SET con el nombre viejo, así que el nombre se queda.
+- Reglas en `contactBook.ts` (tests en `contactBook.test.ts`); disco, Firestore y snapshot en `contactBookService.ts`.
+
+**Fase 2 (no está hecho):** mostrar el nombre de perfil como respaldo («~Ana») en un campo propio que nunca pise el de agenda, y editar el contacto de la agenda desde WhatHero (`chatModify({contact})`).
+
+---
+
 ## 🖼️ Fotos de perfil de los contactos
 
 Cada contacto era un círculo aqua con su inicial. Ahora la lista, el encabezado del chat y la info del contacto muestran su foto de WhatsApp, cuando la tiene y es visible para el número del negocio (muchos la ocultan: ahí sigue la inicial). Lo pidió el producto para que el operador reconozca a sus clientes como en WhatsApp.

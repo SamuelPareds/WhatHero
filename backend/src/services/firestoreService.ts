@@ -11,6 +11,7 @@ import { defaultSessionAlias } from './sessionTarget';
 import { clearSessionGone } from './sessionSupervisor';
 import { rememberOutgoingChat } from './baileysReceipts';
 import { deleteContactPhotoFiles, forgetContactPhoto, noteChatActivity } from './contactPhotoService';
+import { lidOfRemoteJid, lookupAgendaName } from './contactBook';
 
 // Lazy evaluation: getDb() is called only after Firebase is initialized
 function getDb() {
@@ -969,7 +970,15 @@ export async function saveMessageToFirestore(
 
     // Indexar al media_index si aplica (imágenes/videos/docs; no audios ni stickers ni gifs).
     // Fire-and-forget — falla silenciosa para no afectar el flujo principal.
-    const cachedNameForIndex = session.contactNames?.get(phoneNumber);
+    // Nombre de agenda: por el id del chat, el LID con que llegó o el número
+    // hermano (52/521). La línea anterior no tiene agenda: el nombre lo pone la
+    // del número actual (ver contactBookService.ts).
+    const cachedNameForIndex = session.role === 'previous'
+      ? undefined
+      : lookupAgendaName(session.contactNames, phoneNumber, [
+        lidOfRemoteJid(remoteJid),
+        lidOfRemoteJid(message.key.remoteJidAlt),
+      ]);
     writeMediaIndexEntry({
       accountId,
       sessionId,
@@ -1056,126 +1065,6 @@ export async function saveMessageToFirestore(
   } catch (error) {
     console.error('Error saving message to Firestore:', error);
   }
-}
-
-// Extrae phoneNumber + name del payload de un evento de contacts.
-// Devuelve null si no es un contacto procesable (grupo, sin name, etc).
-function extractContactInfo(contact: any): { phoneNumber: string; name: string } | null {
-  // En Baileys v7, si contact.id es un LID, contact.phoneNumber trae el JID real.
-  const rawJid = (contact.phoneNumber ?? contact.id) as string;
-  if (!rawJid || rawJid.endsWith('@g.us')) return null;
-
-  const phoneNumber = extractPhoneNumber(rawJid);
-  if (!phoneNumber) return null;
-
-  // Solo nos importa 'name' (nombre de agenda).
-  // Ignoramos 'notify' (pushName) por decisión de producto.
-  if (!contact.name) return null;
-
-  return { phoneNumber, name: contact.name };
-}
-
-// Cachea el nombre de agenda en memoria sin tocar Firestore.
-// Usado por contacts.upsert (que llega masivamente al conectar).
-export function cacheContactName(contact: any, sessionKey: string, sessions: Map<string, SessionData>) {
-  const session = sessions.get(sessionKey);
-  if (!session) return;
-
-  const info = extractContactInfo(contact);
-  if (!info) return;
-
-  session.contactNames.set(info.phoneNumber, info.name);
-}
-
-// Aplica un cambio de nombre: cachea + actualiza el chat doc SI existe.
-// Usado por contacts.update (deltas reales: renombre en agenda, etc).
-// Si el chat no existe, sólo queda en memoria — se persistirá cuando llegue
-// un mensaje de ese contacto o en la próxima reconciliación.
-export async function applyContactUpdate(contact: any, sessionKey: string, accountId: string, sessions: Map<string, SessionData>) {
-  const session = sessions.get(sessionKey);
-  if (!session?.sessionId) return;
-
-  const info = extractContactInfo(contact);
-  if (!info) return;
-
-  session.contactNames.set(info.phoneNumber, info.name);
-
-  // Intentamos actualizar el chat doc. Si no existe, update() falla con
-  // NOT_FOUND (gRPC code 5) — lo silenciamos porque ese es el caso esperado
-  // para contactos que aún no tienen chat real.
-  try {
-    const chatDocRef = getDb()
-      .collection(ACCOUNTS_COLLECTION)
-      .doc(accountId)
-      .collection('whatsapp_sessions')
-      .doc(session.sessionId)
-      .collection('chats')
-      .doc(info.phoneNumber);
-
-    await chatDocRef.update({
-      contactName: info.name,
-      updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-    });
-    console.log(`[ContactUpdate] Nombre actualizado en chat existente: ${info.phoneNumber} → ${info.name}`);
-  } catch (error: any) {
-    // code 5 = NOT_FOUND. Ignorar: el chat no existe, no hay nada que actualizar.
-    if (error?.code === 5) return;
-    console.error('[ContactUpdate] Error actualizando contact:', error);
-  }
-}
-
-// Reconciliación post-connect: pagina sobre los chats existentes y escribe
-// contactName en aquellos que tienen entrada en el cache pero el doc aún no
-// la tiene (o difiere). O(chatsReales) en lugar de O(agendaCompleta).
-export async function reconcileContactNames(sessionKey: string, accountId: string, sessions: Map<string, SessionData>) {
-  const session = sessions.get(sessionKey);
-  if (!session?.sessionId) return;
-  if (session.contactNames.size === 0) return;
-
-  const sessionId = session.sessionId;
-  const chatsRef = getDb()
-    .collection(ACCOUNTS_COLLECTION)
-    .doc(accountId)
-    .collection('whatsapp_sessions')
-    .doc(sessionId)
-    .collection('chats');
-
-  let updated = 0;
-  let scanned = 0;
-  let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
-  const PAGE_SIZE = 200;
-
-  while (true) {
-    let query = chatsRef.orderBy('__name__').limit(PAGE_SIZE);
-    if (lastDoc) query = query.startAfter(lastDoc);
-
-    const snap = await query.get();
-    if (snap.empty) break;
-
-    const batch = getDb().batch();
-    let writesInBatch = 0;
-
-    for (const doc of snap.docs) {
-      scanned++;
-      const cachedName = session.contactNames.get(doc.id);
-      if (!cachedName) continue;
-      const currentName = doc.get('contactName');
-      if (currentName === cachedName) continue;
-      batch.set(doc.ref, {
-        contactName: cachedName,
-        updatedAt: admin.firestore.FieldValue.serverTimestamp(),
-      }, { merge: true });
-      writesInBatch++;
-      updated++;
-    }
-
-    if (writesInBatch > 0) await batch.commit();
-
-    if (snap.size < PAGE_SIZE) break;
-    lastDoc = snap.docs[snap.docs.length - 1];
-  }
-
-  console.log(`[Reconcile] Sesión ${sessionId}: ${scanned} chats escaneados, ${updated} nombres actualizados.`);
 }
 
 // Los internos del equipo guardan su chatId. Si se quedaran apuntando al LID,
